@@ -1,0 +1,7 @@
+*.log
+backup/
+payload/
+fixperm.sh
+config.txt
+adb.exe
+*.dll
