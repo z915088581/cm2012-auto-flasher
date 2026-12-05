@@ -1,0 +1,121 @@
+================================================
+CM201-2 刷机工具 v2.6（按钮版）使用说明
+================================================
+
+【这是什么】
+  一个 Windows 桌面窗口，点按钮就把 CM201-2 刷完。
+  adb 命令、分区校验、字节比对、MD5 回读全部封装好了。
+
+【适用机器】
+  中国移动魔百盒 CM201-2（朝歌 ZG 代工，主板 M8273）
+  Hi3798MV300 / 1GB / 8GB eMMC / WiFi MT7668RSN
+  盒子已 root，adb 5555 能连
+
+【运行条件】
+  Windows 7 及以上，系统自带 PowerShell 5.1 即可
+
+【打开方式】
+  双击 启动工具.vbs（无黑框，推荐）
+  或   启动工具.bat（备用）
+
+【刷机包放哪】
+  按优先级自动查找：
+    1) 工具目录下的 update.zip
+    2) 工具目录下 upgrade\update.zip
+    3) 工具目录下 payload\update.zip
+    4) D: 到 Z: 每个盘的 \update.zip 和 \upgrade\update.zip
+  都找不到就点左边【选择刷机包】手动选一个 zip，
+  选完会记进 config.txt，下次自动用。
+
+【界面说明】
+  左边按钮，从上到下：
+
+  环境检测        只读。看连接、root、分区表、备份是否齐全
+  一键完整刷机    备份 → 校验 → 写 boot+logo → 部署 system → 重启
+  只刷 boot+logo  最小改动，system 不动
+  只刷 recovery   只写 mmcblk0p3，写完自动回读比 MD5
+  只部署 system   不重启，方便自己验证
+  备份全部分区    boot/logo/misc/recovery 全备，盒子一份电脑一份
+  回滚            用备份把 boot/logo/recovery 覆盖回去
+
+  选择刷机包      手动指定 update.zip
+  配置文件        打开 config.txt
+  打开备份夹     直接跳到 backup 目录
+
+  右上角圆点亮绿 = 已经连上过盒子
+  右下角显示当前用的是哪个刷机包，绿色表示已指定
+
+【进度显示】
+  状态栏上方有一条细进度条：
+    蓝色  = 正在跑
+    绿色  = 跑完并且全部校验通过
+    红色  = 中途停了，看日志最后一行找原因
+  状态栏左侧同步显示当前步骤，例如「推送目录树（几分钟）」
+  一键完整刷机的进度是连续的 0→100，
+  不是每段都从头跑一遍
+
+【配置文件 config.txt】
+  IP=192.168.3.185:5555   盒子地址
+  ADB=                    留空自动在本目录找 adb.exe
+  CUSTOM_REC=             指定 recovery 镜像的完整路径
+  ZIP=                    指定刷机包路径
+  改完关掉窗口重开生效
+
+【本机分区（实机读到的）】
+  system   -> mmcblk0p15  1024MB
+  boot     -> mmcblk0p9     16MB
+  logo     -> mmcblk0p7      8MB
+  recovery -> mmcblk0p3     16MB
+  misc     -> mmcblk0p10     2MB
+  userdata -> mmcblk0p16   5.2GB
+  工具内部全部走 by-name 软链接，不写死 p 编号
+
+【备份是增量的】
+  盒子里 /data 已有且大小正确 → 跳过，不重做
+  电脑 backup\ 里已有且大小正确 → 跳过，不重拉
+  所以第二次跑【一键完整刷机】会快很多
+
+【关于盒端命令】
+  盒子上可能缺 wc / unzip / head 这类命令，工具做了两套校验：
+    推送后先用 ls -l 读大小比对
+    写完后用 dd 自己输出的字节数复核
+    两个都对得上才算成功
+  点【环境检测】会列出 dd/ls/wc/md5sum/head/sync/unzip/busybox
+  哪些能用、哪些缺，缺的步骤会自动绕开。
+
+【内置的拦截规则】
+  · 没有原机 boot 备份          → 不写 boot
+  · 新 boot 内核串和原机不一致   → 直接中止，一个字节都不写
+  · push 后盒子端字节数对不上    → 不写
+  · dd 没回 records out         → 立刻停
+  · rec 镜像 >16MB / <4MB / 头不对 → 不写
+  · 写完 recovery 自动回读比 MD5
+
+【目录】
+  payload\   从 zip 解出来的东西，删掉就重新解
+  backup\    从盒子拉回来的分区备份，回滚的第一道保险
+
+【刷 recovery 的三种来源】
+  点【只刷 recovery】时，按这个顺序找镜像：
+    1) 【选择 rec 镜像】手动指定的那个（最优先）
+    2) payload\recovery.img
+    3) update.zip 里解出来的 recovery.img
+  都没有就会提示缺镜像，并在日志里列出三条出路。
+
+  选了镜像后会当场校验并打印：
+    大小、格式（ANDROID! 还是 uImage）、内核串、MD5
+  如果内核串和原机 rec 不一致，会黄色警告 —— 刷进去可能起不来。
+
+  注意：2018 朝歌老版包（只有 boot.img + logo.img）里没有 rec，
+  这是正常的，不是工具的问题。
+
+【出问题】
+  · 连不上：CMD 里 taskkill /f /im adb.exe，再点环境检测
+  · 找不到包：把 update.zip 拖进工具目录，或用【选择刷机包】
+  · 一直转圈：U 盘拔了或盒子休眠，重插再试
+  · 黑屏超过 3 分钟：短接主板救砖，别反复上电
+
+【不做的事】
+  · 不走 recovery 刷 update.zip
+    本机 rec 是厂商私有密钥签名，第三方包必然验签失败
+  · 不写 loader / bootargs / baseparam（写错直接变砖）

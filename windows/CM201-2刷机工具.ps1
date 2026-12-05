@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.5
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.6
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -506,11 +506,17 @@ function DoRecovery {
       if (Test-Path $p) { $img = $p }
     }
   }
+  if ($img -and ($Cfg.CustomRec -eq $img)) {
+    OutL '使用手动指定的 rec 镜像' 's'
+  }
   if (-not $img) {
     Prog 25 '没找到 recovery.img'
     OutL '这个包里没有 recovery.img' 'e'
     OutL '2018 朝歌老版固件只有 boot.img 和 logo.img，没有 recovery' 'w'
-    OutL '要刷 rec 就换 2021-05-23 那个 update.zip，或手动把 recovery.img 丢进 payload 目录' 'w'
+    OutL '想刷 rec 有三种办法：' 's'
+    OutL '  1) 点左边【选择 rec 镜像】，直接选一个 recovery.img'
+    OutL '  2) 换 2021-05-23 那个 update.zip（里面有 rec）'
+    OutL '  3) 手动把 recovery.img 放进 payload 目录'
     return $false
   }
   OutL "待写镜像：$img"
@@ -673,7 +679,7 @@ try {
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.5'
+$form.Text = 'CM201-2 刷机工具  v2.6'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -818,12 +824,99 @@ $btnZip.Add_Click({
   if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     $script:cfg.Zip = $dlg.FileName
     Save-Cfg
-    Update-ZipLabel
+    Update-InfoLabel
     Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|刷机包已指定：$($dlg.FileName)"
     Set-Stat '刷机包已更新' 's'
   }
 })
 $nav.Controls.Add($btnZip)
+
+$btnRec = New-Object System.Windows.Forms.Button
+$btnRec.Text = '   选择 rec 镜像'
+$btnRec.Size = New-Object System.Drawing.Size(172, 28)
+$btnRec.FlatStyle = 'Flat'
+$btnRec.FlatAppearance.BorderSize = 1
+$btnRec.FlatAppearance.BorderColor = Col '#33333A'
+$btnRec.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
+$btnRec.BackColor = Col '#202026'
+$btnRec.ForeColor = Col '#8C8C95'
+$btnRec.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$btnRec.TextAlign = 'MiddleLeft'
+$btnRec.Cursor = 'Hand'
+$btnRec.Add_Click({
+  $dlg = New-Object System.Windows.Forms.OpenFileDialog
+  $dlg.Title = '选择 recovery.img'
+  $dlg.Filter = '镜像文件 (*.img)|*.img|所有文件 (*.*)|*.*'
+  try { $dlg.InitialDirectory = $script:Payload } catch { }
+  if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $f = $dlg.FileName
+    $fi = Get-Item $f
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|校验 rec 镜像"
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|文件：$f"
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|大小：$($fi.Length) 字节"
+    $bad = $false
+    if ($fi.Length -gt 16777216) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|超过 16MB，recovery 分区装不下"; $bad = $true }
+    if ($fi.Length -lt 4194304)  { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|小于 4MB，不像 recovery 镜像"; $bad = $true }
+    if (-not $bad) {
+      $fs = [System.IO.File]::OpenRead($f)
+      $buf = New-Object byte[] 64
+      $null = $fs.Read($buf, 0, 64)
+      $fs.Close()
+      $a8 = [System.Text.Encoding]::ASCII.GetString($buf, 0, 8)
+      $u32 = [BitConverter]::ToUInt32($buf, 0)
+      if ($a8.StartsWith('ANDROID!')) {
+        Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：Android boot 镜像（ANDROID!）"
+      } elseif ($u32 -eq 0x27051956) {
+        Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：uImage（0x27051956）"
+      } else {
+        Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|文件头既不是 ANDROID! 也不是 uImage，多半不是 rec 镜像"
+        $bad = $true
+      }
+      if (-not $bad) {
+        $k = ''
+        try {
+          $bytes = [System.IO.File]::ReadAllBytes($f)
+          $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $m = [regex]::Match($txt, 'Linux-[0-9A-Za-z_.]+')
+          if ($m.Success) { $k = $m.Value }
+        } catch { }
+        if ($k) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|内核：$k" }
+        else    { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|读不出内核串" }
+        $rk = ''
+        $rb = Join-Path $script:BackupDir 'bak_recovery.img'
+        if (Test-Path $rb) {
+          try {
+            $bb = [System.IO.File]::ReadAllBytes($rb)
+            $tt = [System.Text.Encoding]::ASCII.GetString($bb)
+            $mm = [regex]::Match($tt, 'Linux-[0-9A-Za-z_.]+')
+            if ($mm.Success) { $rk = $mm.Value }
+          } catch { }
+        }
+        if ($rk) {
+          Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|原机 rec 内核：$rk"
+          if ($k -and ($k -ne $rk)) {
+            Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|内核和原机不一致，刷进去可能起不来，确认机型再动手"
+          } elseif ($k) {
+            Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|内核一致，可以刷"
+          }
+        }
+        $md5 = (Get-FileHash -Algorithm MD5 -Path $f).Hash.ToLower()
+        Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|MD5：$md5"
+      }
+    }
+    if ($bad) {
+      Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|这个文件不建议刷，未记录"
+      Set-Stat 'rec 镜像不合格' 'e'
+      return
+    }
+    $script:cfg.CustomRec = $f
+    Save-Cfg
+    Update-InfoLabel
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已指定 rec 镜像，点【只刷 recovery】开始写"
+    Set-Stat 'rec 镜像已指定' 's'
+  }
+})
+$nav.Controls.Add($btnRec)
 
 $btnCfg = New-Object System.Windows.Forms.Button
 $btnCfg.Text = '   配置文件'
@@ -872,7 +965,8 @@ function Layout-Ui {
   $nh = $h - 118
   $btnBak.SetBounds(12, ($nh - 36), 172, 28)
   $btnCfg.SetBounds(12, ($nh - 70), 172, 28)
-  $btnZip.SetBounds(12, ($nh - 104), 172, 28)
+  $btnRec.SetBounds(12, ($nh - 104), 172, 28)
+  $btnZip.SetBounds(12, ($nh - 138), 172, 28)
 
   $sw = [int]($w * 0.55)
   $lblStatus.SetBounds(0, 0, $sw, 36)
@@ -905,12 +999,17 @@ function Save-Cfg {
   } catch { }
 }
 
-function Update-ZipLabel {
-  if ($script:cfg.Zip -and (Test-Path $script:cfg.Zip)) {
-    $lblZip.Text = ('刷机包：' + (Split-Path -Leaf $script:cfg.Zip) + '   ')
+function Update-InfoLabel {
+  $zp = '包：自动搜索'
+  if ($script:cfg.Zip -and (Test-Path $script:cfg.Zip)) { $zp = '包：' + (Split-Path -Leaf $script:cfg.Zip) }
+  $rp = 'rec：未指定'
+  if ($script:cfg.CustomRec -and (Test-Path $script:cfg.CustomRec)) { $rp = 'rec：' + (Split-Path -Leaf $script:cfg.CustomRec) }
+  $lblZip.Text = ($zp + '    ' + $rp + '   ')
+  if ($script:cfg.CustomRec -and (Test-Path $script:cfg.CustomRec)) {
+    $lblZip.ForeColor = Col '#22C55E'
+  } elseif ($script:cfg.Zip -and (Test-Path $script:cfg.Zip)) {
     $lblZip.ForeColor = Col '#22C55E'
   } else {
-    $lblZip.Text = '刷机包：自动搜索   '
     $lblZip.ForeColor = Col '#7C7C85'
   }
 }
@@ -920,6 +1019,7 @@ function Set-Busy([bool]$b) {
   $btnCfg.Enabled = -not $b
   $btnBak.Enabled = -not $b
   $btnZip.Enabled = -not $b
+  $btnRec.Enabled = -not $b
 }
 
 function Set-Stat([string]$t, [string]$lv = 'i') {
@@ -1004,6 +1104,7 @@ function Pump-Ui {
       $script:Sync = $null
       Set-Busy $false
       Set-Stat '就绪' 'i'
+Update-InfoLabel
       if ($script:Connected) {
         $lblDot.ForeColor = Col '#22C55E'
         $lblConn.Text = '已连接'
@@ -1088,7 +1189,7 @@ function Start-CmTask([string]$act) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.5"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.6"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
