@@ -25,12 +25,10 @@ E:Signature verification failed, This is a bad package
 
 ```
 windows/
-  01_auto_flash.bat        全自动，双击即跑（推荐）
-  02_step_by_step.bat      分步菜单，用于排查与回滚
+  CM2012_toolbox.bat       唯一入口，菜单里包含全部功能
   unpack.ps1               从 update.zip 中按需解出指定文件
   make_perm.ps1            从 zip 记录里还原文件权限（生成 chmod 脚本）
-  03_flash_recovery.bat    【新增】单独刷写 recovery
-  rec_check.ps1            【新增】recovery 镜像校验（格式/大小/内核标识/MD5）
+  rec_check.ps1            recovery 镜像校验（格式/大小/内核标识/MD5）
 box/
   deploy_system.sh         放到 U 盘，在盒子 root shell 里一条命令跑完
   flash_rec.sh             盒子端单独刷 recovery（带备份与回读校验）
@@ -42,8 +40,20 @@ config.example.txt         配置模板，改名 config.txt 后生效
 1. 把 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 放进 `windows/` 目录
    （也可以把 `adb` 加入 PATH，脚本会用 `where adb` 找）
 2. `update.zip` 放在任意盘的根目录或 `X:\upgrade\update.zip`，脚本会自动扫描 D–I 盘
-3. 双击 `01_auto_flash.bat`
-4. 10 秒倒计时内可按 `Ctrl+C` 取消
+3. 双击 `CM2012_toolbox.bat`，菜单如下
+
+```
+[1] 环境检测（连接 / root / 分区 / 备份状态）
+[2] 一键完整刷机  boot+logo+system，最后重启
+[3] 只刷 boot + logo
+[4] 只刷 recovery
+[5] 只部署 system
+[6] 备份全部分区 boot/logo/misc/recovery
+[7] 回滚 boot / logo / recovery
+[0] 退出
+```
+
+平时直接用 [2]；只想换 rec 用 [4]；出问题用 [7] 回滚。
 
 ## 配置文件
 
@@ -64,7 +74,7 @@ ADB=D:\platform-tools\adb.exe
 | 备份字节校验 | boot 必须 16777216、logo 8388608、misc 2097152 |
 | 推送字节校验 | push 后用 `wc -c` 比对本地与设备上的大小 |
 | dd 结果校验 | 检查 `records out`，异常立即停 |
-| 分步回滚 | `02_step_by_step.bat` 菜单 [6] 用备份写回 boot + logo |
+| 分步回滚 | 菜单 [7] 用备份写回 boot / logo / recovery |
 
 ## 已知风险
 
@@ -74,7 +84,7 @@ ADB=D:\platform-tools\adb.exe
 
 ## 刷写 Recovery（新增）
 
-`windows/03_flash_recovery.bat` 是独立入口，**只动 recovery 分区**（`mmcblk0p3`，16MB），
+菜单 [4] 是独立入口，**只动 recovery 分区**（`mmcblk0p3`，16MB），
 不碰 boot / system / userdata。
 
 流程：
