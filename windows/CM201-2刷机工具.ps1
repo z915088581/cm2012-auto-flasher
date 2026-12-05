@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.4
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.5
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -78,6 +78,19 @@ function OutL {
 function Banner {
   param([string]$t)
   $Sync.LogQueue.Enqueue("$(Get-Date -Format 'HH:mm:ss')|sep|$t")
+}
+
+function Prog {
+  param([int]$p, [string]$m = '')
+  $bp = 0
+  $sp = 100
+  if ($script:SpanBase) { $bp = [int]$script:SpanBase }
+  if ($script:SpanLen) { $sp = [int]$script:SpanLen }
+  $v = $bp + [int](($p * $sp) / 100)
+  if ($v -lt 0) { $v = 0 }
+  if ($v -gt 100) { $v = 100 }
+  $Sync.Pct = $v
+  if ($m) { $Sync.Msg = $m }
 }
 
 function AdbR {
@@ -232,6 +245,7 @@ $BN = '/dev/block/platform/soc/by-name'
 
 function DoBackup {
   Banner '备份关键分区'
+  Prog 5 '连接盒子'
   if (-not (LinkCheck)) { return $false }
   $maps = @(
     @{ n = 'boot';     f = '/data/bak_boot.img';     sz = 16777216; pk = 'bak_boot.img' },
@@ -239,7 +253,10 @@ function DoBackup {
     @{ n = 'misc';     f = '/data/bak_misc.img';     sz = 2097152;  pk = 'bak_misc.img' },
     @{ n = 'recovery'; f = '/data/bak_recovery.img'; sz = 16777216; pk = 'bak_recovery.img' }
   )
+  $bi = 0
   foreach ($m in $maps) {
+    $bi++
+    Prog (10 + $bi * 12) ("备份 $($m.n)")
     $t = AdbS "ls -l $($m.f)"
     if ($t -match ("\s+" + $m.sz + "\s+")) {
       OutL "$($m.n) 盒子里已有备份，跳过" 'i'
@@ -262,6 +279,7 @@ function DoBackup {
   }
   OutL '字节数校验通过' 's'
 
+  Prog 70 '回传到电脑'
   Banner '回传到电脑'
   foreach ($m in $maps) {
     $dst = Join-Path $Cfg.Backup $m.pk
@@ -273,10 +291,12 @@ function DoBackup {
     if (Test-Path $dst) { OutL "  已保存 $($m.pk)（$((Get-Item $dst).Length) 字节）" 's' }
     else { OutL "  $($m.pk) 拉取失败" 'w' }
   }
+  Prog 100 '备份完成'
   return $true
 }
 
 function EnsureBoot {
+  Prog 10 '准备刷机包'
   $bp = Join-Path $Cfg.Payload 'boot.img'
   if (Test-Path $bp) { OutL '本地已有 boot.img，跳过解包'; return $true }
   $z = ZipFind
@@ -297,6 +317,7 @@ function EnsureBoot {
   $n = ZipExpand $z $Cfg.Payload @('boot.img', 'logo.img')
   if (-not (Test-Path $bp)) { OutL '解包后没有 boot.img' ''; return $false }
   OutL "解出 $n 个条目" 's'
+  Prog 100 '包已就绪'
   return $true
 }
 
@@ -305,6 +326,7 @@ function DoBootLogo {
   $bp = Join-Path $Cfg.Payload 'boot.img'
   $lp = Join-Path $Cfg.Payload 'logo.img'
 
+  Prog 15 '检查原机备份'
   $bak = Join-Path $Cfg.Backup 'bak_boot.img'
   if (-not (Test-Path $bak)) {
     OutL '电脑上没有原机 boot 备份，先在盒子里补做'
@@ -328,6 +350,7 @@ function DoBootLogo {
   }
   OutL "原机 boot 备份：$((Get-Item $bak).Length) 字节" 's'
 
+  Prog 35 '比对内核标识'
   $k1 = KernStr $bak
   $k2 = KernStr $bp
   OutL "原机内核：$(if($k1){$k1}else{'(读不出)'})"
@@ -336,6 +359,7 @@ function DoBootLogo {
   if ($k1 -ne $k2) { OutL '内核标识不一致，这个 boot.img 不是给这台机器的，中止' ''; return $false }
   OutL '内核标识一致' 's'
 
+  Prog 50 '推送到盒子'
   OutL '推送到盒子（约 10MB，看网速）...'
   $pushOut = (& $Cfg.Adb -s $Cfg.Serial push $bp /data/new_boot.img 2>&1 | Out-String).Trim()
   if ($pushOut) { OutL $pushOut }
@@ -351,8 +375,9 @@ function DoBootLogo {
     OutL "推送完整，$rsz 字节" 's'
   }
 
+  Prog 78 '写入 boot 分区'
   $o = AdbS "dd if=/data/new_boot.img of=$BN/boot"
-  if ($o -notmatch 'records out') { OutL "写 boot 失败：$o" ''; return $false }
+  if ($o -notmatch 'records out') { OutL "写 boot 失败：$o" 'e'; return $false }
   if ($o -match '(\d+)\s+bytes transferred') {
     $wr = [long]$matches[1]
     if ($wr -ne $lsz) { OutL "dd 只写入 $wr 字节，应为 $lsz" ''; return $false }
@@ -368,6 +393,7 @@ function DoBootLogo {
   OutL 'boot 已写入' 's'
 
   if (Test-Path $lp) {
+    Prog 90 '写入 logo 分区'
     OutL '写 logo ...'
     $null = & $Cfg.Adb -s $Cfg.Serial push $lp /data/new_logo.img 2>&1
     $o = AdbS "dd if=/data/new_logo.img of=$BN/logo"
@@ -376,11 +402,13 @@ function DoBootLogo {
   } else {
     OutL '包里没有 logo.img，跳过' 'w'
   }
+  Prog 100 '引导写入完成'
   return $true
 }
 
 function DoSystem {
   Banner '部署 system'
+  Prog 5 '检查盒端环境'
   $src = Join-Path $Cfg.Payload 'system'
 
   $df = AdbS 'df /system'
@@ -397,18 +425,21 @@ function DoSystem {
       $zp = "$u/upgrade/update.zip"
       $t = AdbS "ls -l $zp"
       if ($t -match 'update\.zip') {
+        Prog 30 '盒内解压 system'
         OutL '盒子里有 unzip，U 盘也有包，直接在盒内解压（权限自动保留）' 's'
         $null = AdbS 'mount -o remount,rw /system'
         $o = AdbS "cd / && unzip -o '$zp' 'system/*'"
         OutL $o
-        if ($o -match 'No such file|not found|error') { OutL '盒内解压报错' ''; return $false }
+        if ($o -match 'No such file|not found|error') { OutL '盒内解压报错' 'e'; return $false }
         $null = AdbS 'sync'
+        Prog 100 'system 部署完成'
         OutL 'system 已覆盖完成' 's'
         return $true
       }
     }
   }
 
+  Prog 20 '准备解包'
   OutL '改走电脑推送（会慢一些）'
   if (-not (Test-Path $src)) {
     $z = ZipFind
@@ -419,6 +450,7 @@ function DoSystem {
     if (-not (Test-Path $src)) { OutL '解包失败，没有 system 目录' ''; return $false }
   }
 
+  Prog 45 '推送目录树（几分钟）'
   $null = AdbS 'mount -o remount,rw /system'
   OutL '推送中，不要断电 ...' 'w'
   $pushed = & $Cfg.Adb -s $Cfg.Serial push "$src\." '/system' 2>&1
@@ -429,6 +461,7 @@ function DoSystem {
     $fp = Join-Path $Cfg.Root 'fixperm.sh'
     PermBuild $z $fp
     if (Test-Path $fp) {
+      Prog 90 '修正文件权限'
       $null = & $Cfg.Adb -s $Cfg.Serial push $fp /data/fixperm.sh 2>&1
       OutL '按包内属性修正权限 ...'
       $null = AdbS 'sh /data/fixperm.sh'
@@ -437,17 +470,20 @@ function DoSystem {
     }
   }
   $null = AdbS 'sync'
+  Prog 100 'system 部署完成'
   OutL 'system 部署完成' 's'
   return $true
 }
 
 function DoRecovery {
   Banner '写入 recovery'
+  Prog 5 '准备'
   $rec = "$BN/recovery"
   $partSz = 16777216
 
   $refBak = Join-Path $Cfg.Backup 'bak_recovery.img'
   if (-not (Test-Path $refBak)) {
+    Prog 12 '备份原机 recovery'
     OutL '备份原机 recovery ...'
     $o = AdbS "dd if=$rec of=/data/bak_recovery.img"
     if ($o -notmatch 'records out') { OutL '备份失败，停止' ''; return $false }
@@ -470,9 +506,16 @@ function DoRecovery {
       if (Test-Path $p) { $img = $p }
     }
   }
-  if (-not $img) { OutL '找不到 recovery.img，把它放到 payload 目录或在配置里写 CUSTOM_REC' ''; return $false }
+  if (-not $img) {
+    Prog 25 '没找到 recovery.img'
+    OutL '这个包里没有 recovery.img' 'e'
+    OutL '2018 朝歌老版固件只有 boot.img 和 logo.img，没有 recovery' 'w'
+    OutL '要刷 rec 就换 2021-05-23 那个 update.zip，或手动把 recovery.img 丢进 payload 目录' 'w'
+    return $false
+  }
   OutL "待写镜像：$img"
 
+  Prog 40 '校验镜像'
   $ck = RecCheck $img $refBak $partSz
   if (-not $ck) { return $false }
   OutL "大小 $($ck.Size) 字节 / 格式 $($ck.Format) / MD5 $($ck.Md5)" 's'
@@ -480,6 +523,7 @@ function DoRecovery {
   if ($ck.RefKernel) { OutL "原机内核：$($ck.RefKernel)" }
   if ($ck.Mismatch) { OutL '内核标识与原机 rec 不一致，这个镜像可能是给别的机型的，仍然继续（后果自负）' 'w' }
 
+  Prog 55 '推送到盒子'
   $pushOut = (& $Cfg.Adb -s $Cfg.Serial push $img /data/new_recovery.img 2>&1 | Out-String).Trim()
   if ($pushOut) { OutL $pushOut }
   $rsz = GetSize '/data/new_recovery.img'
@@ -492,8 +536,9 @@ function DoRecovery {
     OutL "推送完整，$rsz 字节" 's'
   }
 
+  Prog 78 '写入 recovery 分区'
   $o = AdbS "dd if=/data/new_recovery.img of=$rec"
-  if ($o -notmatch 'records out') { OutL "写入失败：$o" ''; return $false }
+  if ($o -notmatch 'records out') { OutL "写入失败：$o" 'e'; return $false }
   if ($o -match '(\d+)\s+bytes transferred') {
     $wr = [long]$matches[1]
     if ($wr -ne $ck.Size) { OutL "dd 只写入 $wr 字节，应为 $($ck.Size)" ''; return $false }
@@ -502,6 +547,7 @@ function DoRecovery {
   $null = AdbS 'sync'
   OutL 'recovery 已写入' 's'
 
+  Prog 92 '回读比对'
   OutL '回读比对 ...'
   if (($ck.Size % 512) -eq 0) {
     $cnt = [long]($ck.Size / 512)
@@ -520,17 +566,22 @@ function DoRecovery {
     OutL "回读不一致：写入 $($ck.Md5) / 回读 $bm，建议立即回滚" ''
   }
   $null = AdbS 'rm -f /data/rb_rec.bin /data/new_recovery.img'
+  Prog 100 'recovery 刷写完成'
   return $true
 }
 
 function DoRestore {
   Banner '回滚'
+  Prog 10 '准备回滚'
   $pairs = @(
     @{ n = 'boot';     f = '/data/bak_boot.img' },
     @{ n = 'logo';     f = '/data/bak_logo.img' },
     @{ n = 'recovery'; f = '/data/bak_recovery.img' }
   )
+  $ri = 0
   foreach ($p in $pairs) {
+    $ri++
+    Prog (10 + $ri * 28) ("还原 $($p.n)")
     $t = AdbS "ls -l $($p.f)"
     if ($t -match 'No such file') { OutL "$($p.n) 没有备份，跳过" 'w'; continue }
     $o = AdbS "dd if=$($p.f) of=$BN/$($p.n)"
@@ -538,20 +589,27 @@ function DoRestore {
     else { OutL "$($p.n) 还原失败" '' }
   }
   $null = AdbS 'sync'
+  Prog 100 '回滚完成'
   return $true
 }
 
 function DoEnv {
   Banner '环境检测'
+  Prog 5 '连接盒子'
   if (-not (LinkCheck)) { return $false }
+  Prog 25 '读 /system 容量'
   Banner '/system 容量'
   OutL (AdbS 'df /system')
+  Prog 45 '读分区表'
   Banner '分区映射'
   OutL (AdbS 'ls -l /dev/block/platform/soc/by-name')
+  Prog 60 '查备份'
   Banner '盒子里的备份'
   OutL (AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img')
+  Prog 75 '读空间'
   Banner '/data 剩余空间'
   OutL (AdbS 'df /data')
+  Prog 88 '探测盒端命令'
   Banner '盒端命令可用性'
   $bins = AdbS 'ls -l /system/bin'
   $xbin = AdbS 'ls -l /system/xbin'
@@ -562,18 +620,29 @@ function DoEnv {
       OutL "$c  缺失（相关步骤会自动绕开）" 'w'
     }
   }
+  Prog 100 '检测完成'
   return $true
 }
 
 function DoFull {
   Banner '一键完整刷机'
   OutL '流程：备份 → boot+logo → system → 重启'
-  if (-not (LinkCheck)) { return $false }
-  if (-not (DoBackup)) { OutL '备份阶段失败，已停止，未做任何写入' ''; return $false }
+  $script:SpanBase = 0
+  $script:SpanLen = 18
+  if (-not (DoBackup)) { OutL '备份阶段失败，已停止，未做任何写入' 'e'; return $false }
+  $script:SpanBase = 18
+  $script:SpanLen = 12
   if (-not (EnsureBoot)) { return $false }
-  if (-not (DoBootLogo)) { OutL '引导写入失败，已停止' ''; return $false }
-  if (-not (DoSystem)) { OutL 'system 部署失败，已停止' ''; return $false }
+  $script:SpanBase = 30
+  $script:SpanLen = 30
+  if (-not (DoBootLogo)) { OutL '引导写入失败，已停止' 'e'; return $false }
+  $script:SpanBase = 60
+  $script:SpanLen = 32
+  if (-not (DoSystem)) { OutL 'system 部署失败，已停止' 'e'; return $false }
+  $script:SpanBase = 92
+  $script:SpanLen = 8
   $null = AdbS 'sync'
+  Prog 100 '全部完成'
   Banner '全部完成'
   OutL '5 秒后自动重启，期间可关闭窗口取消' 'w'
   Start-Sleep -Seconds 5
@@ -582,6 +651,8 @@ function DoFull {
   return $true
 }
 
+$script:SpanBase = 0
+$script:SpanLen = 100
 try {
   switch ($Action) {
     'env'      { $null = DoEnv }
@@ -602,7 +673,7 @@ try {
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.4'
+$form.Text = 'CM201-2 刷机工具  v2.5'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -656,6 +727,15 @@ $log.WordWrap = $false
 $log.ScrollBars = 'Both'
 $log.DetectUrls = $false
 
+$progBg = New-Object System.Windows.Forms.Panel
+$progBg.BackColor = Col '#1A1A1E'
+
+$progFill = New-Object System.Windows.Forms.Panel
+$progFill.BackColor = Col '#3B82F6'
+$progFill.Location = New-Object System.Drawing.Point(0, 0)
+$progFill.Size = New-Object System.Drawing.Size(0, 6)
+$progBg.Controls.Add($progFill)
+
 $status = New-Object System.Windows.Forms.Panel
 $status.BackColor = Col '#1F1F24'
 
@@ -676,11 +756,14 @@ $lblZip.TextAlign = 'MiddleRight'
 $status.Controls.Add($lblZip)
 
 $form.Controls.Add($log)
+$form.Controls.Add($progBg)
 $form.Controls.Add($nav)
 $form.Controls.Add($hdr)
 $form.Controls.Add($status)
 
 $script:NavButtons = @()
+$script:Pct = 0
+$script:LastMsg = ''
 
 $acts = @(
   @{ k = 'env';      t = '环境检测';        c = '#3B82F6' },
@@ -777,14 +860,16 @@ function Layout-Ui {
   $h = $form.ClientSize.Height
   $hdr.SetBounds(0, 0, $w, 76)
   $status.SetBounds(0, ($h - 36), $w, 36)
-  $nav.SetBounds(0, 76, 196, ($h - 112))
+  $progBg.SetBounds(0, ($h - 42), $w, 6)
+  $nav.SetBounds(0, 76, 196, ($h - 118))
 
-  $log.SetBounds(204, 84, ($w - 212), ($h - 120))
+  $log.SetBounds(204, 84, ($w - 212), ($h - 126))
+  Set-ProgFill $script:Pct
 
   $lblDot.Location = New-Object System.Drawing.Point(($w - 130), 24)
   $lblConn.Location = New-Object System.Drawing.Point(($w - 112), 27)
 
-  $nh = $h - 112
+  $nh = $h - 118
   $btnBak.SetBounds(12, ($nh - 36), 172, 28)
   $btnCfg.SetBounds(12, ($nh - 70), 172, 28)
   $btnZip.SetBounds(12, ($nh - 104), 172, 28)
@@ -796,6 +881,17 @@ function Layout-Ui {
 
 $form.Add_Resize({ Layout-Ui })
 Layout-Ui
+
+function Set-ProgFill([int]$pct) {
+  $w = $progBg.ClientSize.Width
+  if ($w -lt 2) { $w = 2 }
+  if ($pct -lt 0) { $pct = 0 }
+  if ($pct -gt 100) { $pct = 100 }
+  $fw = [int](($w * $pct) / 100)
+  if ($fw -lt 0) { $fw = 0 }
+  if ($fw -gt $w) { $fw = $w }
+  try { $progFill.Width = $fw } catch { }
+}
 
 function Save-Cfg {
   $lines = @(
@@ -875,6 +971,18 @@ function Add-Line([string]$raw) {
 function Pump-Ui {
   if ($script:Sync) {
     if ($script:Sync.Ok) { $script:Connected = $true }
+    $pct = 0
+    try { $pct = [int]$script:Sync.Pct } catch { }
+    if ($pct -ne $script:Pct) {
+      $script:Pct = $pct
+      Set-ProgFill $pct
+    }
+    $msg = ''
+    try { $msg = [string]$script:Sync.Msg } catch { }
+    if ($msg -and ($msg -ne $script:LastMsg)) {
+      $script:LastMsg = $msg
+      Set-Stat $msg 'r'
+    }
     $q = $script:Sync.LogQueue
     $it = ''
     try {
@@ -901,6 +1009,12 @@ function Pump-Ui {
         $lblConn.Text = '已连接'
         $lblConn.ForeColor = Col '#22C55E'
       }
+      if ($script:Pct -ge 100) {
+        $progFill.BackColor = Col '#22C55E'
+      } else {
+        $progFill.BackColor = Col '#EF4444'
+      }
+      $script:LastMsg = ''
     }
   }
 }
@@ -929,6 +1043,10 @@ function Start-CmTask([string]$act) {
   }
 
   Set-Busy $true
+  $script:Pct = 0
+  $script:LastMsg = ''
+  $progFill.BackColor = Col '#3B82F6'
+  Set-ProgFill 0
   $names = @{
     env = '环境检测'; full = '一键完整刷机'; bootlogo = '刷写 boot + logo';
     recovery = '刷写 recovery'; system = '部署 system'; backup = '备份全部分区';
@@ -970,7 +1088,7 @@ function Start-CmTask([string]$act) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.4"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.5"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
