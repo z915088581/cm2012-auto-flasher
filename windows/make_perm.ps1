@@ -1,5 +1,5 @@
 param(
-  [Parameter(Mandatory=$true)][string]$ZipPath,
+  [Parameter(Mandatory=$true)][Alias('Zip','ZipPath')][string]$ZipPath,
   [Parameter(Mandatory=$true)][string]$Out
 )
 

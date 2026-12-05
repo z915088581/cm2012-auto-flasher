@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 chcp 936 >nul 2>&1
-title CM201-2 刷机工具箱 v2.0
+title CM201-2 刷机工具箱 v2.1
 color 0A
 
 set "ROOT=%~dp0"
@@ -15,6 +15,7 @@ set "BN=/dev/block/platform/soc/by-name"
 set "REC=%BN%/recovery"
 set "PARTSZ=16777216"
 set "CUSTOM_REC="
+set "ZIP="
 
 if not exist "%BAK%" mkdir "%BAK%"
 if not exist "%PAY%" mkdir "%PAY%"
@@ -42,11 +43,11 @@ exit /b
 :MAIN
 cls
 echo ==================================================
-echo        CM201-2 刷机工具箱  v2.0
+echo        CM201-2 刷机工具箱  v2.1
 echo ==================================================
 echo   adb  : %ADB%
 echo   盒子 : %IP%
-echo   包   : %PAY%
+echo   缓存 : %PAY%
 echo --------------------------------------------------
 echo   [1] 环境检测（连接 / root / 分区 / 备份状态）
 echo   [2] 一键完整刷机  boot+logo+system，最后重启
@@ -57,6 +58,7 @@ echo   [6] 备份全部分区 boot/logo/misc/recovery
 echo   [7] 回滚 boot / logo / recovery
 echo   [0] 退出
 echo --------------------------------------------------
+set "OPT="
 set /p "OPT=请选择: "
 if "%OPT%"=="1" ( call :ENV & goto MAIN )
 if "%OPT%"=="2" ( call :FULL & goto MAIN )
@@ -82,13 +84,23 @@ if errorlevel 1 exit /b 2
 exit /b 0
 
 
+:FINDZIP
+if defined ZIP exit /b 0
+if exist "%ROOT%update.zip" set "ZIP=%ROOT%update.zip"
+if not defined ZIP for %%D in (D E F G H I) do (
+  if not defined ZIP if exist "%%D:\update.zip" set "ZIP=%%D:\update.zip"
+  if not defined ZIP if exist "%%D:\upgrade\update.zip" set "ZIP=%%D:\upgrade\update.zip"
+)
+exit /b 0
+
+
 :ENV
 cls
 echo ===== 环境检测 =====
 call :CONNECT
 if errorlevel 2 goto E_ROOT
 if errorlevel 1 goto E_CONN
-echo   [OK] 已连接，root 权限正常
+echo   [OK] 已连接，root 正常
 echo.
 echo ---- /system 容量 ----
 "%ADB%" shell df /system > "%T1%" 2>&1
@@ -146,21 +158,180 @@ echo   回传电脑 ...
 "%ADB%" pull /data/bak_misc.img "%BAK%" >nul 2>&1
 "%ADB%" pull /data/bak_recovery.img "%BAK%" >nul 2>&1
 echo.
-echo   [OK] 备份完成，已存到 %BAK%
+echo   [OK] 已存到 %BAK%
 echo.
 pause
 exit /b
 
 
+:PREP_BOOT
+if exist "%PAY%\boot.img" (
+  echo     [跳过] 本地已有 boot.img
+  exit /b 0
+)
+call :FINDZIP
+if not defined ZIP (
+  echo     [错误] 找不到 update.zip，也没有 payload\boot.img
+  pause
+  exit /b 1
+)
+echo     从包里解出 boot.img / logo.img ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%unpack.ps1" -Zip "!ZIP!" -Out "%PAY%" -Items boot.img,logo.img > "%T1%" 2>&1
+if not exist "%PAY%\boot.img" (
+  echo     [错误] 解包失败
+  type "%T1%"
+  pause
+  exit /b 1
+)
+echo     [OK]
+exit /b 0
+
+
+:WRITE_BOOT
+if not exist "%BAK%\bak_boot.img" "%ADB%" pull /data/bak_boot.img "%BAK%" >nul 2>&1
+if not exist "%BAK%\bak_boot.img" (
+  echo     [错误] 没有原机 boot 备份，先执行菜单 [6]
+  pause
+  exit /b 1
+)
+set "K1="
+set "K2="
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%kern_id.ps1" -Img "%BAK%\bak_boot.img" > "%T1%" 2>&1
+for /f "usebackq delims=" %%A in ("%T1%") do if not defined K1 set "K1=%%A"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%kern_id.ps1" -Img "%PAY%\boot.img" > "%T2%" 2>&1
+for /f "usebackq delims=" %%A in ("%T2%") do if not defined K2 set "K2=%%A"
+echo     原机 : !K1!
+echo     新包 : !K2!
+if "!K1!"=="" (
+  echo     [错误] 读不出原机内核标识
+  pause
+  exit /b 1
+)
+if not "!K1!"=="!K2!" (
+  color 0C
+  echo     [中止] 内核标识不一致，这个 boot.img 不是给这台机器的
+  echo     没有做任何写入
+  pause
+  color 0A
+  exit /b 1
+)
+
+"%ADB%" push "%PAY%\boot.img" /data/new_boot.img > "%T1%" 2>&1
+for %%F in ("%PAY%\boot.img") do set "LSZ=%%~zF"
+"%ADB%" shell "wc -c < /data/new_boot.img" > "%T1%" 2>&1
+set "RSZ="
+for /f "tokens=1 delims= " %%A in ('type "%T1%"') do if not defined RSZ set "RSZ=%%A"
+if not "!RSZ!"=="!LSZ!" (
+  echo     [错误] 推送不完整 本地 !LSZ! / 盒子 !RSZ!
+  pause
+  exit /b 1
+)
+"%ADB%" shell "dd if=/data/new_boot.img of=%BN%/boot" > "%T1%" 2>&1
+findstr /C:"records out" "%T1%" >nul
+if errorlevel 1 goto E_WRITE
+
+if exist "%PAY%\logo.img" (
+  "%ADB%" push "%PAY%\logo.img" /data/new_logo.img >nul 2>&1
+  "%ADB%" shell "dd if=/data/new_logo.img of=%BN%/logo" > "%T1%" 2>&1
+  findstr /C:"records out" "%T1%" >nul
+  if errorlevel 1 goto E_WRITE
+)
+echo     [OK] boot + logo 已写入
+exit /b 0
+
+
 :BOOTONLY
 cls
 echo ===== 刷写 boot + logo =====
+call :CONNECT
+if errorlevel 2 goto E_ROOT
+if errorlevel 1 goto E_CONN
 call :PREP_BOOT
 if errorlevel 1 exit /b
 call :WRITE_BOOT
 if errorlevel 1 exit /b
 echo.
-echo   [OK] boot 与 logo 已写入，system 未改动
+echo   [OK] 已写入，system 未改动
+pause
+exit /b
+
+
+:PREP_SYS
+if exist "%PAY%\system" exit /b 0
+call :FINDZIP
+if not defined ZIP (
+  echo     [错误] 找不到 update.zip
+  pause
+  exit /b 1
+)
+echo     正在解压 system 目录树，约一分钟 ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%unpack.ps1" -Zip "!ZIP!" -Out "%PAY%" -Items system > "%T1%" 2>&1
+if not exist "%PAY%\system" (
+  echo     [错误] 解包失败
+  type "%T1%"
+  pause
+  exit /b 1
+)
+exit /b 0
+
+
+:PUSH_SYS
+call :PREP_SYS
+if errorlevel 1 exit /b 1
+"%ADB%" shell "mount -o remount,rw /system" > "%T1%" 2>&1
+"%ADB%" push "%PAY%\system\." /system
+if errorlevel 1 goto E_PUSH
+if not defined ZIP call :FINDZIP
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%make_perm.ps1" -Zip "!ZIP!" -Out "%ROOT%fixperm.sh" >nul 2>&1
+if exist "%ROOT%fixperm.sh" (
+  "%ADB%" push "%ROOT%fixperm.sh" /data/fixperm.sh >nul 2>&1
+  "%ADB%" shell "sh /data/fixperm.sh" >nul 2>&1
+  "%ADB%" shell "rm -f /data/fixperm.sh" >nul 2>&1
+)
+exit /b 0
+
+
+:DO_SYSTEM
+"%ADB%" shell "ls /system/bin/unzip" > "%T1%" 2>&1
+findstr /C:"unzip" "%T1%" >nul
+if errorlevel 1 goto SYS_PUSH
+
+set "UPATH="
+"%ADB%" shell "ls /mnt" > "%T1%" 2>&1
+findstr /C:"sda" "%T1%" >nul
+if not errorlevel 1 set "UPATH=/mnt/sda/sda1"
+if not defined UPATH goto SYS_PUSH
+"%ADB%" shell "ls -l !UPATH!/upgrade/update.zip" > "%T1%" 2>&1
+findstr /C:"update.zip" "%T1%" >nul
+if errorlevel 1 goto SYS_PUSH
+
+echo     盒内有 unzip，直接在盒子里解压（权限自动保留）
+"%ADB%" shell "mount -o remount,rw /system" > "%T1%" 2>&1
+"%ADB%" shell "cd / && unzip -o '!UPATH!/upgrade/update.zip' 'system/*'"
+if errorlevel 1 goto E_PUSH
+exit /b 0
+
+:SYS_PUSH
+echo     U 盘没包或盒内没 unzip，改走电脑推送（较慢）
+call :PUSH_SYS
+if errorlevel 1 exit /b 1
+exit /b 0
+
+
+:SYSFLASH
+cls
+echo ===== 只部署 system =====
+call :CONNECT
+if errorlevel 2 goto E_ROOT
+if errorlevel 1 goto E_CONN
+set "GO="
+set /p "GO=确认覆盖 /system？输入 YES : "
+if /I not "!GO!"=="YES" exit /b
+call :DO_SYSTEM
+if errorlevel 1 exit /b
+"%ADB%" shell sync >nul 2>&1
+echo.
+echo   [OK] system 已部署，重启请手动 adb reboot 或用菜单 [2]
 pause
 exit /b
 
@@ -170,8 +341,9 @@ cls
 echo ===== 一键完整刷机 =====
 echo.
 echo   流程：备份 → boot+logo → system → 重启
-echo   中途失败会停下，不会带着半成品开机
+echo   任何一步失败都会停下
 echo.
+set "GO="
 set /p "GO=继续？输入 YES : "
 if /I not "!GO!"=="YES" exit /b
 
@@ -215,178 +387,13 @@ if errorlevel 1 exit /b
 "%ADB%" shell sync >nul 2>&1
 echo.
 echo ==================================================
-echo   全部完成，5 秒后重启
-echo   取消按 Ctrl+C
+echo   全部完成，5 秒后重启（Ctrl+C 可取消）
 echo ==================================================
 ping -n 5 127.0.0.1 >nul
 "%ADB%" reboot
 echo.
-echo   已重启。出画面 1-2 分钟；黑屏超过 3 分钟需要短接救砖。
+echo   已重启。出画面 1-2 分钟；黑屏超过 3 分钟需短接救砖。
 echo.
-pause
-exit /b
-
-
-:PREP_BOOT
-if exist "%PAY%\boot.img" (
-  echo     [跳过] 本地已有 boot.img
-  exit /b 0
-)
-set "ZIP="
-if exist "%ROOT%update.zip" set "ZIP=%ROOT%update.zip"
-if not defined ZIP for %%D in (D E F G H I) do (
-  if not defined ZIP if exist "%%D:\update.zip" set "ZIP=%%D:\update.zip"
-  if not defined ZIP if exist "%%D:\upgrade\update.zip" set "ZIP=%%D:\upgrade\update.zip"
-)
-if not defined ZIP (
-  echo     [错误] 找不到 update.zip，也没有本地 payload\boot.img
-  pause
-  exit /b 1
-)
-echo     从包里解出 boot.img / logo.img ...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%unpack.ps1" -Zip "!ZIP!" -Out "%PAY%" -Items boot.img,logo.img > "%T1%" 2>&1
-if not exist "%PAY%\boot.img" (
-  echo     [错误] 解包失败
-  type "%T1%"
-  pause
-  exit /b 1
-)
-echo     [OK]
-exit /b 0
-
-
-:WRITE_BOOT
-if not exist "%BAK%\bak_boot.img" "%ADB%" pull /data/bak_boot.img "%BAK%" >nul 2>&1
-if not exist "%BAK%\bak_boot.img" (
-  echo     [错误] 没有原机 boot 备份，无法比对内核
-  pause
-  exit /b 1
-)
-set "K1="
-set "K2="
-for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$b=[IO.File]::ReadAllBytes('%BAK%\bak_boot.img');$s=[Text.Encoding]::ASCII.GetString($b);[regex]::Matches($s,'Linux-[0-9A-Za-z_.]+')|Select -First 1|%%{$_.Value}"`) do set "K1=%%A"
-for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$b=[IO.File]::ReadAllBytes('%PAY%\boot.img');$s=[Text.Encoding]::ASCII.GetString($b);[regex]::Matches($s,'Linux-[0-9A-Za-z_.]+')|Select -First 1|%%{$_.Value}"`) do set "K2=%%A"
-echo     原机 : !K1!
-echo     新包 : !K2!
-if "!K1!"=="" (
-  echo     [错误] 读不出原机内核标识
-  pause
-  exit /b 1
-)
-if not "!K1!"=="!K2!" (
-  color 0C
-  echo     [中止] 内核标识不一致，这个 boot.img 不是给这台机器的
-  echo     没有做任何写入
-  pause
-  exit /b 1
-)
-color 0A
-
-"%ADB%" push "%PAY%\boot.img" /data/new_boot.img > "%T1%" 2>&1
-for %%F in ("%PAY%\boot.img") do set "LSZ=%%~zF"
-"%ADB%" shell "wc -c < /data/new_boot.img" > "%T1%" 2>&1
-set "RSZ="
-for /f "tokens=1 delims= " %%A in ('type "%T1%"') do if not defined RSZ set "RSZ=%%A"
-if not "!RSZ!"=="!LSZ!" (
-  echo     [错误] 推送不完整 本地 !LSZ! / 盒子 !RSZ!
-  pause
-  exit /b 1
-)
-"%ADB%" shell "dd if=/data/new_boot.img of=%BN%/boot" > "%T1%" 2>&1
-findstr /C:"records out" "%T1%" >nul
-if errorlevel 1 goto E_WRITE
-
-if exist "%PAY%\logo.img" (
-  "%ADB%" push "%PAY%\logo.img" /data/new_logo.img >nul 2>&1
-  "%ADB%" shell "dd if=/data/new_logo.img of=%BN%/logo" > "%T1%" 2>&1
-  findstr /C:"records out" "%T1%" >nul
-  if errorlevel 1 goto E_WRITE
-)
-echo     [OK] boot + logo 已写入
-exit /b 0
-
-
-:DO_SYSTEM
-"%ADB%" shell "ls /system/bin/unzip" > "%T1%" 2>&1
-findstr /C:"unzip" "%T1%" >nul
-if not errorlevel 1 goto SYS_LOCAL
-echo     盒子没有 unzip，走电脑推送（较慢）
-call :PREP_SYS
-if errorlevel 1 exit /b 1
-"%ADB%" shell "mount -o remount,rw /system" > "%T1%" 2>&1
-"%ADB%" push "%PAY%\system" /system
-if errorlevel 1 goto E_PUSH
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%make_perm.ps1" -Zip "!ZIP!" -Out "%ROOT%fixperm.sh" >nul 2>&1
-"%ADB%" push "%ROOT%fixperm.sh" /data/fixperm.sh >nul 2>&1
-"%ADB%" shell "sh /data/fixperm.sh" >nul 2>&1
-"%ADB%" shell "rm -f /data/fixperm.sh" >nul 2>&1
-exit /b 0
-
-:SYS_LOCAL
-set "UPATH="
-"%ADB%" shell "ls /mnt" > "%T1%" 2>&1
-findstr /C:"sda" "%T1%" >nul
-if not errorlevel 1 set "UPATH=/mnt/sda/sda1"
-if not defined UPATH goto SYS_PUSH
-"%ADB%" shell "ls -l !UPATH!/upgrade/update.zip" > "%T1%" 2>&1
-findstr /C:"update.zip" "%T1%" >nul
-if errorlevel 1 goto SYS_PUSH
-"%ADB%" shell "mount -o remount,rw /system" > "%T1%" 2>&1
-echo     盒内解压 system 目录树，几分钟，别断电 ...
-"%ADB%" shell "cd / && unzip -o '!UPATH!/upgrade/update.zip' 'system/*'"
-if errorlevel 1 goto E_PUSH
-exit /b 0
-
-:SYS_PUSH
-echo     U 盘里没有包，改走电脑推送
-call :PREP_SYS
-if errorlevel 1 exit /b 1
-"%ADB%" shell "mount -o remount,rw /system" > "%T1%" 2>&1
-"%ADB%" push "%PAY%\system" /system
-if errorlevel 1 goto E_PUSH
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%make_perm.ps1" -Zip "!ZIP!" -Out "%ROOT%fixperm.sh" >nul 2>&1
-"%ADB%" push "%ROOT%fixperm.sh" /data/fixperm.sh >nul 2>&1
-"%ADB%" shell "sh /data/fixperm.sh" >nul 2>&1
-"%ADB%" shell "rm -f /data/fixperm.sh" >nul 2>&1
-exit /b 0
-
-:PREP_SYS
-if exist "%PAY%\system" exit /b 0
-if not defined ZIP (
-  if exist "%ROOT%update.zip" set "ZIP=%ROOT%update.zip"
-  if not defined ZIP for %%D in (D E F G H I) do (
-    if not defined ZIP if exist "%%D:\update.zip" set "ZIP=%%D:\update.zip"
-    if not defined ZIP if exist "%%D:\upgrade\update.zip" set "ZIP=%%D:\upgrade\update.zip"
-  )
-)
-if not defined ZIP (
-  echo     [错误] 找不到 update.zip
-  pause
-  exit /b 1
-)
-echo     正在解压 system 目录树，约一分钟 ...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%unpack.ps1" -Zip "!ZIP!" -Out "%PAY%" -Items system > "%T1%" 2>&1
-if not exist "%PAY%\system" (
-  echo     [错误] 解包失败
-  pause
-  exit /b 1
-)
-exit /b 0
-
-
-:SYSFLASH
-cls
-echo ===== 只部署 system =====
-call :CONNECT
-if errorlevel 2 goto E_ROOT
-if errorlevel 1 goto E_CONN
-set /p "GO=确认覆盖 /system？输入 YES : "
-if /I not "!GO!"=="YES" exit /b
-call :DO_SYSTEM
-if errorlevel 1 exit /b
-"%ADB%" shell sync >nul 2>&1
-echo.
-echo   [OK] system 已部署，可回菜单用 [2] 或手动 adb reboot 重启
 pause
 exit /b
 
@@ -419,13 +426,7 @@ set "IMG="
 if defined CUSTOM_REC if exist "!CUSTOM_REC!" set "IMG=!CUSTOM_REC!"
 if not defined IMG if exist "%PAY%\recovery.img" set "IMG=%PAY%\recovery.img"
 if not defined IMG (
-  if not defined ZIP (
-    if exist "%ROOT%update.zip" set "ZIP=%ROOT%update.zip"
-    if not defined ZIP for %%D in (D E F G H I) do (
-      if not defined ZIP if exist "%%D:\update.zip" set "ZIP=%%D:\update.zip"
-      if not defined ZIP if exist "%%D:\upgrade\update.zip" set "ZIP=%%D:\upgrade\update.zip"
-    )
-  )
+  call :FINDZIP
   if defined ZIP (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%unpack.ps1" -Zip "!ZIP!" -Out "%PAY%" -Items recovery.img > "%T1%" 2>&1
     if exist "%PAY%\recovery.img" set "IMG=%PAY%\recovery.img"
@@ -444,14 +445,15 @@ findstr /C:"KERNEL_MISMATCH=1" "%T2%" >nul
 if not errorlevel 1 (
   color 0C
   echo.
-  echo   [警告] 内核标识与原型机 rec 不一致
+  echo   [警告] 内核标识与原机 rec 不一致
+  set "GO="
   set /p "GO=仍然继续？输入 FORCE : "
-  if /I not "!GO!"=="FORCE" ( echo   已取消 & pause & exit /b )
+  if /I not "!GO!"=="FORCE" ( echo   已取消，未写入 & pause & color 0A & exit /b )
   color 0A
 )
 for /f "tokens=1,* delims==" %%A in ('findstr /C:"SIZE=" "%T2%"') do set "RSIZE=%%B"
 for /f "tokens=1,* delims==" %%A in ('findstr /C:"MD5=" "%T2%"') do set "RMD5=%%B"
-echo     [OK] !RSIZE! 字节，MD5 !RMD5!
+echo     [OK] !RSIZE! 字节  MD5 !RMD5!
 
 echo.
 echo [4] 写入
@@ -480,16 +482,13 @@ if "!BSZ!"=="!RSIZE!" (
 if "!BACKMD5!"=="" (
   echo     [跳过] 盒子缺 head 或 md5sum，回读校验未执行
 ) else (
-  if "!BACKMD5:~31,1!"=="" (
-    echo     [跳过] 取到的不是 md5 值
+  if /I "!BACKMD5!"=="!RMD5!" (
+    echo     [OK] 回读一致
   ) else (
-    if /I "!BACKMD5!"=="!RMD5!" (
-      echo     [OK] 回读一致
-    ) else (
-      color 0C
-      echo     [警告] 回读 MD5 不一致，建议立即回滚
-      pause
-    )
+    color 0C
+    echo     [警告] 回读 MD5 不一致，建议用菜单 [7] 回滚
+    pause
+    color 0A
   )
 )
 "%ADB%" shell "rm -f /data/rb_rec.bin /data/new_recovery.img" >nul 2>&1
@@ -508,6 +507,7 @@ call :CONNECT
 if errorlevel 2 goto E_ROOT
 if errorlevel 1 goto E_CONN
 echo   将用 /data 下的备份覆盖 boot / logo / recovery
+set "GO="
 set /p "GO=确认？输入 YES : "
 if /I not "!GO!"=="YES" exit /b
 
@@ -526,7 +526,7 @@ exit /b
 :E_ADB
 color 0C
 echo   [错误] 找不到 adb.exe
-echo   把 adb.exe 放到本目录，或写进 config.txt 的 ADB=
+echo   把 adb.exe 放到本目录，或在 config.txt 里写 ADB=完整路径
 pause
 exit /b 1
 
@@ -545,7 +545,7 @@ exit /b 1
 
 :E_BAK
 color 0C
-echo   [失败] 备份没有成功，已停止
+echo   [失败] 备份没成功，已停止
 type "%T1%"
 pause
 exit /b 1
@@ -567,7 +567,7 @@ exit /b 1
 :E_IMG
 color 0C
 echo   [错误] 找不到 recovery.img
-echo   放到 payload\recovery.img，或 config.txt 里写 CUSTOM_REC=
+echo   放到 payload\recovery.img，或 config.txt 写 CUSTOM_REC=
 pause
 exit /b 1
 

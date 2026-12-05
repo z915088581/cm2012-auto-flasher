@@ -19,7 +19,9 @@ foreach ($e in $z.Entries) {
   foreach ($w in $want) {
     if ($w -eq 'system') {
       if ($e.FullName -like 'system/*') { $hit = $true }
-    } elseif ($e.FullName -eq $w -or $e.Name -eq $w) {
+    } elseif ($e.FullName -eq $w) {
+      $hit = $true
+    } elseif ($e.Name -eq $w -and $e.FullName -eq $e.Name) {
       $hit = $true
     }
   }
