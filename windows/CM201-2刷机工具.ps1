@@ -73,6 +73,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyCon
 function OutL {
   param([string]$t, [string]$lv = 'i')
   $Sync.LogQueue.Enqueue("$(Get-Date -Format 'HH:mm:ss')|$lv|$t")
+  $script:LastLine = $t
+  if ($lv -eq 'e') { $Sync.LastErr = $t }
 }
 
 function Banner {
@@ -126,6 +128,10 @@ function LinkCheck {
     return $false
   }
   OutL 'root 权限正常' 's'
+  if (-not (HasCmd 'dd')) {
+    OutL '盒子上没有 dd，无法读写分区，所有刷写都被拦下' 'e'
+    return $false
+  }
   return $true
 }
 
@@ -194,6 +200,38 @@ function PermBuild {
   [System.IO.File]::WriteAllText($Out, $txt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function DfInfo([string]$target) {
+  $r = @{ Total = 0; Used = 0; Free = 0; Pct = 0; Ok = $false }
+  $o = AdbS ('df ' + $target)
+  foreach ($ln in ($o -split "`n")) {
+    if ($ln -match '\s([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)%') {
+      $r.Total = [long]$matches[1]
+      $r.Used  = [long]$matches[2]
+      $r.Free  = [long]$matches[3]
+      $r.Pct   = [int]$matches[4]
+      $r.Ok    = $true
+    }
+  }
+  return $r
+}
+
+function Bar([int]$pct, [int]$n) {
+  if ($n -lt 6) { $n = 6 }
+  $f = [int](($pct * $n) / 100)
+  if ($f -lt 0) { $f = 0 }
+  if ($f -gt $n) { $f = $n }
+  return ('[' + ('#' * $f) + ('.' * ($n - $f)) + ']')
+}
+
+function HasCmd([string]$c) {
+  foreach ($base in @('/system/bin/', '/system/xbin/')) {
+    $o = AdbS ('ls -l ' + $base + $c)
+    if ($o -match ('/' + [regex]::Escape($c) + '\s*($|\r|\n)')) { return $true }
+    if ($o -match ('/' + [regex]::Escape($c) + '$')) { return $true }
+  }
+  return $false
+}
+
 function GetSize {
   param([string]$Path)
   # 盒子上不一定有 wc，改用 ls -l 读第 5 列
@@ -256,30 +294,23 @@ function DoBackup {
   $bi = 0
   foreach ($m in $maps) {
     $bi++
-    Prog (10 + $bi * 12) ("备份 $($m.n)")
-    $t = AdbS "ls -l $($m.f)"
-    if ($t -match ("\s+" + $m.sz + "\s+")) {
-      OutL "$($m.n) 盒子里已有备份，跳过" 'i'
+    Prog (8 + $bi * 11) ("备份 $($m.n)")
+    $have = GetSize $m.f
+    if ($have -eq $m.sz) {
+      OutL "$($m.n) 盒子里已有正确备份，跳过" 'i'
       continue
     }
     OutL "读取 $($m.n) ..."
     $o = AdbS "dd if=$BN/$($m.n) of=$($m.f)"
-    if ($o -notmatch 'records out') {
-      OutL "dd 失败：$o" ''
-      return $false
-    }
-    OutL "$($m.n) 备份完成" 's'
+    if ($o -notmatch 'records out') { OutL "dd 失败：$o" 'e'; return $false }
+    $wr = -1
+    if ($o -match '(\d+)\s+bytes transferred') { $wr = [long]$matches[1] }
+    if ($wr -lt 0) { $wr = GetSize $m.f }
+    if ($wr -ne $m.sz) { OutL "$($m.n) 备份 $wr 字节，应为 $($m.sz)" 'e'; return $false }
+    OutL "$($m.n) 备份完成（$wr 字节）" 's'
   }
-  Start-Sleep -Milliseconds 400
-  $ls = AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img'
-  OutL $ls
-  if ($ls -notmatch '16777216') {
-    OutL 'boot 备份字节数不对，备份没成功' ''
-    return $false
-  }
-  OutL '字节数校验通过' 's'
 
-  Prog 70 '回传到电脑'
+  Prog 62 '回传到电脑'
   Banner '回传到电脑'
   foreach ($m in $maps) {
     $dst = Join-Path $Cfg.Backup $m.pk
@@ -288,10 +319,15 @@ function DoBackup {
       continue
     }
     $null = & $Cfg.Adb -s $Cfg.Serial pull $m.f $Cfg.Backup 2>&1
-    if (Test-Path $dst) { OutL "  已保存 $($m.pk)（$((Get-Item $dst).Length) 字节）" 's' }
-    else { OutL "  $($m.pk) 拉取失败" 'w' }
+    if ((Test-Path $dst) -and ((Get-Item $dst).Length -eq $m.sz)) {
+      OutL "  已保存 $($m.pk)（$((Get-Item $dst).Length) 字节）" 's'
+    } else {
+      OutL "  $($m.pk) 拉取失败或大小不对" 'e'
+      return $false
+    }
   }
   Prog 100 '备份完成'
+  OutL '四个分区都已存到 backup 目录' 's'
   return $true
 }
 
@@ -390,6 +426,8 @@ function DoBootLogo {
   } else {
     OutL 'dd 输出里没有字节数，无法二次校验，按成功处理' 'w'
   }
+  if ($Sync.HasSync) { $null = AdbS 'sync' }
+  else { Start-Sleep -Seconds 2 }
   OutL 'boot 已写入' 's'
 
   if (Test-Path $lp) {
@@ -408,68 +446,77 @@ function DoBootLogo {
 
 function DoSystem {
   Banner '部署 system'
-  Prog 5 '检查盒端环境'
+  Prog 5 '检查盒端空间'
   $src = Join-Path $Cfg.Payload 'system'
 
-  $df = AdbS 'df /system'
-  OutL $df
-
-  $unz = AdbS 'ls /system/bin/unzip'
-  $useBox = [bool]($unz -match '/system/bin/unzip')
-
-  if ($useBox) {
-    $mounts = AdbS 'ls /mnt'
-    $u = $null
-    if ($mounts -match 'sda') { $u = '/mnt/sda/sda1' }
-    if ($u) {
-      $zp = "$u/upgrade/update.zip"
-      $t = AdbS "ls -l $zp"
-      if ($t -match 'update\.zip') {
-        Prog 30 '盒内解压 system'
-        OutL '盒子里有 unzip，U 盘也有包，直接在盒内解压（权限自动保留）' 's'
-        $null = AdbS 'mount -o remount,rw /system'
-        $o = AdbS "cd / && unzip -o '$zp' 'system/*'"
-        OutL $o
-        if ($o -match 'No such file|not found|error') { OutL '盒内解压报错' 'e'; return $false }
-        $null = AdbS 'sync'
-        Prog 100 'system 部署完成'
-        OutL 'system 已覆盖完成' 's'
-        return $true
-      }
-    }
+  $sd = DfInfo '/system'
+  if ($sd.Ok) {
+    OutL (Bar $sd.Pct 28 + " 已用 $($sd.Pct)%")
+    OutL ("/system 总 $([math]::Round($sd.Total / 1024, 0)) MB · 剩余 $([math]::Round($sd.Free / 1024, 0)) MB")
+  } else {
+    OutL (AdbS 'df /system')
   }
+  $dd = DfInfo '/data'
+  if ($dd.Ok) { OutL ("/data 空闲 $([math]::Round($dd.Free / 1024, 0)) MB") }
 
-  Prog 20 '准备解包'
-  OutL '改走电脑推送（会慢一些）'
+  Prog 16 '电脑端解包'
   if (-not (Test-Path $src)) {
     $z = ZipFind
-    if (-not $z) { OutL '找不到 update.zip' ''; return $false }
-    OutL '正在解压 system 目录树，约一分钟 ...'
+    if (-not $z) { OutL '找不到 update.zip' 'e'; return $false }
+    OutL '在电脑上解压 system 目录树，约一分钟 ...'
     $n = ZipExpand $z $Cfg.Payload @('system')
     OutL "解出 $n 个文件"
-    if (-not (Test-Path $src)) { OutL '解包失败，没有 system 目录' ''; return $false }
+    if (-not (Test-Path $src)) { OutL '解包失败，没有 system 目录' 'e'; return $false }
+  } else {
+    OutL '电脑上已有 system 目录，直接用'
   }
 
-  Prog 45 '推送目录树（几分钟）'
-  $null = AdbS 'mount -o remount,rw /system'
-  OutL '推送中，不要断电 ...' 'w'
-  $pushed = & $Cfg.Adb -s $Cfg.Serial push "$src\." '/system' 2>&1
-  OutL (($pushed | Out-String).Trim())
+  Prog 32 '统计体积'
+  $need = 0
+  try { $need = [long]((Get-ChildItem $src -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum) } catch { $need = 0 }
+  if ($need -le 0) { OutL '统计不出 system 目录体积，不知道要占多少空间' 'e'; return $false }
+  OutL ("system 目录 $([math]::Round($need / 1048576, 1)) MB")
+  if ($sd.Ok -and ($sd.Free -gt 0)) {
+    $freeB = [long]$sd.Free * 1024
+    if ($need -gt $freeB) {
+      OutL ("塞不下：需要 $([math]::Round($need / 1048576, 1)) MB，/system 只剩 $([math]::Round($freeB / 1048576, 1)) MB") 'e'
+      return $false
+    }
+    OutL '/system 剩余空间够用' 's'
+  }
 
+  Prog 42 '挂载可写'
+  $null = AdbS 'mount -o remount,rw /system'
+  OutL '推送目录树（几分钟，不要断电）...' 'w'
+  $pushed = (& $Cfg.Adb -s $Cfg.Serial push "$src\." '/system' 2>&1 | Out-String).Trim()
+  OutL $pushed
+  if ($pushed -match 'error:|failed|Permission denied') { OutL '推送报错，检查上面输出' 'e'; return $false }
+
+  Prog 78 '修正文件权限'
   $z = ZipFind
   if ($z) {
     $fp = Join-Path $Cfg.Root 'fixperm.sh'
     PermBuild $z $fp
     if (Test-Path $fp) {
-      Prog 90 '修正文件权限'
       $null = & $Cfg.Adb -s $Cfg.Serial push $fp /data/fixperm.sh 2>&1
       OutL '按包内属性修正权限 ...'
       $null = AdbS 'sh /data/fixperm.sh'
       $null = AdbS 'rm -f /data/fixperm.sh'
       OutL '权限已修正' 's'
+    } else {
+      OutL '生成权限脚本失败，跳过修正' 'w'
     }
   }
-  $null = AdbS 'sync'
+
+  Prog 90 '落盘'
+  if ($Sync.HasSync) {
+    $null = AdbS 'sync'
+    OutL '已 sync 落盘' 's'
+  } else {
+    Start-Sleep -Seconds 2
+    OutL '盒子没有 sync，延时 2 秒等缓存落盘' 'w'
+  }
+
   Prog 100 'system 部署完成'
   OutL 'system 部署完成' 's'
   return $true
@@ -550,7 +597,14 @@ function DoRecovery {
     if ($wr -ne $ck.Size) { OutL "dd 只写入 $wr 字节，应为 $($ck.Size)" ''; return $false }
     OutL "dd 写入 $wr 字节，与源文件一致" 's'
   }
-  $null = AdbS 'sync'
+  Prog 86 '落盘'
+  if ($Sync.HasSync) {
+    $null = AdbS 'sync'
+    OutL '已 sync 落盘' 's'
+  } else {
+    Start-Sleep -Seconds 2
+    OutL '盒子没有 sync，延时 2 秒等缓存落盘' 'w'
+  }
   OutL 'recovery 已写入' 's'
 
   Prog 92 '回读比对'
@@ -671,30 +725,85 @@ function DoEnv {
   Banner '环境检测'
   Prog 5 '连接盒子'
   if (-not (LinkCheck)) { return $false }
-  Prog 25 '读 /system 容量'
-  Banner '/system 容量'
-  OutL (AdbS 'df /system')
-  Prog 45 '读分区表'
-  Banner '分区映射'
+
+  Prog 18 '读机型与分区'
+  Banner '设备信息'
+  $model = AdbS 'getprop ro.product.model'
+  if (-not $model -or $model -match 'not found|^\s*$') { $model = AdbS 'getprop ro.product.device' }
+  OutL ("机型：$model")
+  $bk = Join-Path $Cfg.Backup 'bak_boot.img'
+  $kern = ''
+  if (Test-Path $bk) { $kern = KernStr $bk }
+  if ($kern) { OutL ("原机内核：$kern") } else { OutL '电脑上还没有原机 boot 备份，内核未知' 'w' }
   OutL (AdbS 'ls -l /dev/block/platform/soc/by-name')
-  Prog 60 '查备份'
+
+  Prog 38 '读 /system 空间'
+  Banner '/system 空间'
+  $sd = DfInfo '/system'
+  if ($sd.Ok) {
+    OutL (Bar $sd.Pct 28 + " 已用 $($sd.Pct)%")
+    OutL ("总 $([math]::Round($sd.Total / 1024, 0)) MB · 已用 $([math]::Round($sd.Used / 1024, 0)) MB · 剩余 $([math]::Round($sd.Free / 1024, 0)) MB")
+    if ($sd.Free -lt 400000) { OutL 'system 剩余不到 390MB，覆盖大包会塞不下' 'w' }
+  } else {
+    OutL '读不出 /system 空间' 'w'
+  }
+
+  Prog 58 '读 /data 空间'
+  Banner '/data 空间'
+  $dd = DfInfo '/data'
+  if ($dd.Ok) {
+    OutL (Bar $dd.Pct 28 + " 已用 $($dd.Pct)%")
+    OutL ("总 $([math]::Round($dd.Total / 1024, 0)) MB · 已用 $([math]::Round($dd.Used / 1024, 0)) MB · 空闲 $([math]::Round($dd.Free / 1024, 0)) MB")
+    if ($dd.Free -lt 200000) { OutL '/data 空闲不到 200MB，推大文件可能失败' 'w' }
+  } else {
+    OutL '读不出 /data 空间' 'w'
+  }
+
+  Prog 72 '查原机备份'
   Banner '盒子里的备份'
   OutL (AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img')
-  Prog 75 '读空间'
-  Banner '/data 剩余空间'
-  OutL (AdbS 'df /data')
-  Prog 88 '探测盒端命令'
-  Banner '盒端命令可用性'
-  $bins = AdbS 'ls -l /system/bin'
-  $xbin = AdbS 'ls -l /system/xbin'
-  foreach ($c in @('dd', 'ls', 'wc', 'md5sum', 'head', 'sync', 'unzip', 'busybox')) {
-    if (($bins -match ('(?m)\s' + $c + '$')) -or ($xbin -match ('(?m)\s' + $c + '$'))) {
-      OutL "$c  可用" 's'
+
+  Prog 86 '探测盒端命令'
+  Banner '盒端命令'
+  $cmds = @(
+    @{ c = 'dd';      d = '分区读写核心';      a = '没有 dd 不能刷，工具会直接拦住' },
+    @{ c = 'ls';      d = '列目录、读大小';    a = '改用电脑侧校验 + dd 字节数' },
+    @{ c = 'wc';      d = '统计字节';          a = '用 ls -l 第 5 列，或 dd 的 bytes 兜底' },
+    @{ c = 'md5sum';  d = '盒内校验镜像';      a = '把镜像回传到电脑算 MD5' },
+    @{ c = 'head';    d = '截取文件头';        a = '用 dd bs=512 count=N 代替' },
+    @{ c = 'sync';    d = '刷写后落盘';        a = '写入后延时 2 秒兜底' },
+    @{ c = 'unzip';   d = '盒内解压 U 盘包';   a = '全部改在电脑解压再推送' },
+    @{ c = 'busybox'; d = '通用小工具';        a = '不依赖，电脑代劳' }
+  )
+  $map = @{}
+  foreach ($it in $cmds) {
+    $ok = HasCmd $it.c
+    $map[$it.c] = $ok
+    if ($ok) {
+      OutL ("{0,-8} 可用    {1}" -f $it.c, $it.d) 's'
     } else {
-      OutL "$c  缺失（相关步骤会自动绕开）" 'w'
+      OutL ("{0,-8} 缺失    {1}  →  {2}" -f $it.c, $it.d, $it.a) 'w'
     }
   }
+  $Sync.HasDd = [bool]$map['dd']
+  $Sync.HasSync = [bool]$map['sync']
+  if (-not $map['dd']) { OutL 'dd 缺失：所有写分区的操作都会被拒绝' 'e' }
+
+  $dt = @()
+  $dt += ('时间      ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+  $dt += ('设备      ' + $Cfg.Serial)
+  $dt += ('机型      ' + $model)
+  $dt += ('内核      ' + $(if ($kern) { $kern } else { '(未知)' }))
+  if ($sd.Ok) { $dt += ("/system   总 $([math]::Round($sd.Total / 1024, 0))MB 已用 $([math]::Round($sd.Used / 1024, 0))MB 剩余 $([math]::Round($sd.Free / 1024, 0))MB") }
+  if ($dd.Ok) { $dt += ("/data     总 $([math]::Round($dd.Total / 1024, 0))MB 已用 $([math]::Round($dd.Used / 1024, 0))MB 空闲 $([math]::Round($dd.Free / 1024, 0))MB") }
+  foreach ($it in $cmds) {
+    $dt += ("{0,-8} {1}" -f $it.c, $(if ($map[$it.c]) { '可用' } else { '缺失（' + $it.a + '）' }))
+  }
+  $Sync.DiagText = ($dt -join "`r`n")
+
   Prog 100 '检测完成'
+  Banner '检测完成'
+  OutL '环境检测通过，缺失命令不影响刷机，工具会自动绕开' 's'
   return $true
 }
 
@@ -748,6 +857,10 @@ try {
     $Sync.Result = 'ok'
   } else {
     OutL '—— 本次任务结束：中途停止，分区未继续写入 ——' 'w'
+    $why = ''
+    try { $why = [string]$Sync.LastErr } catch { }
+    if (-not $why) { try { $why = [string]$script:LastLine } catch { } }
+    if ($why) { OutL ('停止原因：' + $why) 'e' }
     $Sync.Result = 'fail'
   }
   $Sync.Done = $true
@@ -793,6 +906,36 @@ function Find-DevIdx([string]$serial) {
     if ($script:Devices[$i].Serial -eq $serial) { return $i }
   }
   return 0
+}
+
+function Export-Diag {
+  if (-not $script:DiagText) {
+    $null = [System.Windows.Forms.MessageBox]::Show(
+      "还没有诊断数据。`n`n先点【环境检测】跑一遍，跑完再导出。",
+      '没有数据', 'OK', 'Information')
+    return
+  }
+  $p = Join-Path $script:Root ('diagnose_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt')
+  $head = @(
+    'CM201-2 刷机工具  诊断报告',
+    '================================',
+    '工具版本  v3.1',
+    '生成时间  ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
+    ''
+  )
+  try {
+    [System.IO.File]::WriteAllText($p, ((($head + $script:DiagText) -join "`r`n") + "`r`n"), [System.Text.Encoding]::Default)
+  } catch {
+    $null = [System.Windows.Forms.MessageBox]::Show("写文件失败：$($_.Exception.Message)", '导出失败', 'OK', 'Warning')
+    return
+  }
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|诊断报告已保存：$p"
+  Set-Stat '诊断报告已导出' 's'
+  $r = [System.Windows.Forms.MessageBox]::Show(
+    ("报告已保存：`n$p`n`n现在打开看吗？"), '导出完成', 'YesNo', 'Information')
+  if ("$r" -eq 'Yes') {
+    try { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $p + '"') } catch { }
+  }
 }
 
 function Show-DevDialog([string]$title, [string]$n0, [string]$ip0) {
@@ -1108,7 +1251,7 @@ function Show-PackDialog([string]$path) {
 
 # ---------- 主窗口 ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v3.0'
+$form.Text = 'CM201-2 刷机工具  v3.1'
 $form.ClientSize = New-Object System.Drawing.Size(1180, 820)
 $form.MinimumSize = New-Object System.Drawing.Size(1040, 790)
 $form.StartPosition = 'CenterScreen'
@@ -1243,6 +1386,7 @@ $form.Controls.Add($status)
 
 $script:NavButtons = @()
 $script:RecHl = @{ btn = $null; flash = $false }
+$script:DiagText = ''
 $script:Pct = 0
 $script:LastMsg = ''
 
@@ -1261,7 +1405,12 @@ function New-SideBtn([string]$text, [string]$tag, [string]$fg, [int]$h, [string]
   $b.TextAlign = 'MiddleLeft'
   $b.Cursor = 'Hand'
   $kk = $tag
-  if ($tag -eq 'bootx') {
+  if ($tag -eq 'diag') {
+    $b.Add_Click({
+      if ($script:Job) { return }
+      Export-Diag
+    })
+  } elseif ($tag -eq 'bootx') {
     $b.Add_Click({
       if ($script:Job) { return }
       $m = Show-BootDialog
@@ -1307,6 +1456,7 @@ $btnBoot = New-SideBtn '高级启动' 'bootx' '#A9B3C4' 30 '#1A2029'
 $btnZip = New-SideBtn '选择刷机包' 'zip' '#A9B3C4' 30 '#151A22'
 $btnRec = New-SideBtn '选择 rec 镜像' 'rec' '#A9B3C4' 30 '#151A22'
 $btnCfg = New-SideBtn '配置文件' 'cfg' '#8B95A7' 30 '#151A22'
+$btnDiag = New-SideBtn '导出诊断报告' 'diag' '#8B95A7' 30 '#151A22'
 $btnBakD = New-SideBtn '打开备份夹' 'bakdir' '#8B95A7' 30 '#151A22'
 
 function Layout-Ui {
@@ -1324,11 +1474,12 @@ function Layout-Ui {
   $lblConn.Location = New-Object System.Drawing.Point(($w - 88), 26)
 
   $nh = $h - 154
-  $btnBakD.SetBounds(12, ($nh - 32), 224, 30)
-  $btnCfg.SetBounds(12, ($nh - 68), 224, 30)
-  $btnRec.SetBounds(12, ($nh - 104), 224, 30)
-  $btnZip.SetBounds(12, ($nh - 140), 224, 30)
-  $btnBoot.SetBounds(12, ($nh - 176), 224, 30)
+  $btnBakD.SetBounds(12, ($nh - 68), 224, 30)
+  $btnDiag.SetBounds(12, ($nh - 104), 108, 30)
+  $btnCfg.SetBounds(128, ($nh - 104), 108, 30)
+  $btnRec.SetBounds(12, ($nh - 140), 224, 30)
+  $btnZip.SetBounds(12, ($nh - 176), 224, 30)
+  $btnBoot.SetBounds(12, ($nh - 212), 224, 30)
 
   $y = 140
   $btnFull.SetBounds(12, $y, 224, 32); $y += 36
@@ -1498,6 +1649,12 @@ function Pump-Ui {
       try { $actDone = [string]$script:Job.Act } catch { }
       $resDone = ''
       try { $resDone = [string]$script:Sync.Result } catch { }
+      $errDone = ''
+      try { $errDone = [string]$script:Sync.LastErr } catch { }
+      try {
+        $dt = [string]$script:Sync.DiagText
+        if ($dt) { $script:DiagText = $dt }
+      } catch { }
       $script:Job = $null
       $script:Sync = $null
       Set-Busy $false
@@ -1547,8 +1704,10 @@ function Pump-Ui {
           $null = [System.Windows.Forms.MessageBox]::Show($txt, '完成', 'OK', 'Information')
         }
       } elseif ($resDone -eq 'fail') {
+        $whyTxt = ''
+        if ($errDone) { $whyTxt = "`n`n原因：" + $errDone }
         $null = [System.Windows.Forms.MessageBox]::Show(
-          ("任务中途停止了，没有继续往下写。" + "`n`n看日志最后红色的那几行，那里写了原因。" + "`n`n已写入的部分可以用【回滚】还原。"),
+          ("任务中途停止了，没有继续往下写。" + $whyTxt + "`n`n日志最后红色的那行就是原因。" + "`n`n已写入的部分可以用【回滚】还原。"),
           '已停止', 'OK', 'Warning')
       }
     }
@@ -1601,6 +1760,10 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
     Done     = $false
     Ok       = $false
     Result   = ''
+    LastErr  = ''
+    DiagText = ''
+    HasDd    = $null
+    HasSync  = $null
   })
   $script:Sync = $sync
 
@@ -1825,7 +1988,7 @@ Update-DevCombo
 Layout-Ui
 $form.Add_Resize({ Layout-Ui })
 
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.0"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.1"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($script:cfg.Adb){$script:cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|当前设备：$($script:cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
