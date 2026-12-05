@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.8
+﻿# CM201-2 刷机工具 - 按钮式界面 v3.3（命令执行式探测 + adb 超时）
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -109,12 +109,37 @@ function AdbS {
   return (AdbR @('shell', $Cmd))
 }
 
+function AdbT {
+  param([string[]]$ArgList, [int]$Ms = 8000)
+  $so = [System.IO.Path]::GetTempFileName()
+  $se = [System.IO.Path]::GetTempFileName()
+  try {
+    $p = Start-Process -FilePath $Cfg.Adb -ArgumentList $ArgList -NoNewWindow -PassThru -RedirectStandardOutput $so -RedirectStandardError $se
+    if (-not $p.WaitForExit($Ms)) {
+      try { $p.Kill() } catch { }
+      return ''
+    }
+    $t1 = ''
+    try { $t1 = [System.IO.File]::ReadAllText($so) } catch { }
+    $t2 = ''
+    try { $t2 = [System.IO.File]::ReadAllText($se) } catch { }
+    return (($t1 + $t2).Trim())
+  } catch {
+    return ''
+  } finally {
+    try { Remove-Item $so -Force } catch { }
+    try { Remove-Item $se -Force } catch { }
+  }
+}
+
 function LinkCheck {
-  $null = & $Cfg.Adb kill-server 2>&1
-  $null = & $Cfg.Adb start-server 2>&1
-  $null = & $Cfg.Adb connect $Cfg.Serial 2>&1
-  Start-Sleep -Milliseconds 350
-  $d = (& $Cfg.Adb devices 2>&1 | Out-String)
+  OutL '连接盒子 ...'
+  $null = AdbT @('kill-server') 6000
+  $null = AdbT @('start-server') 8000
+  $c = AdbT @('connect', $Cfg.Serial) 8000
+  if ($c) { OutL $c }
+  Start-Sleep -Milliseconds 400
+  $d = AdbT @('devices') 8000
   if ($d -notmatch ([regex]::Escape($Cfg.Serial) + '\s+device')) {
     OutL "连不上 $($Cfg.Serial)" 'e'
     OutL '先在 CMD 执行 taskkill /f /im adb.exe 再重试' 'w'
@@ -224,11 +249,22 @@ function Bar([int]$pct, [int]$n) {
 }
 
 function HasCmd([string]$c) {
-  foreach ($base in @('/system/bin/', '/system/xbin/')) {
-    $o = AdbS ('ls -l ' + $base + $c)
-    if ($o -match 'No such file|not found|Permission denied') { continue }
-    if ($o -match ('/' + [regex]::Escape($c))) { return $true }
+  # 直接执行一次无害调用，看返回码；不再靠 ls 输出猜（这台的 dd 是 dd -> toolbox，没有全路径）
+  $probe = @{
+    dd      = 'dd if=/dev/zero of=/dev/null bs=1 count=1'
+    ls      = 'ls /'
+    wc      = 'wc -c /dev/null'
+    md5sum  = 'md5sum /dev/null'
+    head    = 'head -c 1 /dev/null'
+    sync    = 'sync'
+    unzip   = 'unzip'
+    busybox = 'busybox'
   }
+  $cmd = $probe[$c]
+  if (-not $cmd) { $cmd = $c }
+  $o = AdbS ('(' + $cmd + ') >/dev/null 2>&1; echo RC=$?')
+  if ($o -match 'RC=127') { return $false }
+  if ($o -match 'RC=[0-9]+') { return $true }
   return $false
 }
 
@@ -925,7 +961,7 @@ function Export-Diag {
   $head = @(
     'CM201-2 刷机工具  诊断报告',
     '================================',
-    '工具版本  v3.2',
+    '工具版本  v3.3',
     '生成时间  ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
     ''
   )
@@ -1257,7 +1293,7 @@ function Show-PackDialog([string]$path) {
 
 # ---------- 主窗口 ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v3.2'
+$form.Text = 'CM201-2 刷机工具  v3.3'
 $form.ClientSize = New-Object System.Drawing.Size(1180, 820)
 $form.MinimumSize = New-Object System.Drawing.Size(1040, 790)
 $form.StartPosition = 'CenterScreen'
@@ -1996,7 +2032,7 @@ Update-DevCombo
 Layout-Ui
 $form.Add_Resize({ Layout-Ui })
 
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.2"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.3"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($script:cfg.Adb){$script:cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|当前设备：$($script:cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
