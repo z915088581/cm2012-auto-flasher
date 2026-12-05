@@ -631,6 +631,42 @@ function DoRestore {
   return $true
 }
 
+function DoBoot {
+  $m = [string]$Cfg.BootMode
+  $map = @{
+    system     = @{ t = '重启系统';        c = 'reboot';             d = '正常重启，回到系统' }
+    recovery   = @{ t = '重启到 recovery'; c = 'reboot recovery';    d = '这台 uboot 不认 misc，多数情况无效' }
+    bootloader = @{ t = '重启到 bootloader'; c = 'reboot bootloader'; d = '进 uboot / fastboot 引导' }
+    fastboot   = @{ t = '重启到 fastboot'; c = 'reboot fastboot';    d = 'u-boot 支持时才会进 fastboot' }
+    off        = @{ t = '关机';            c = 'reboot -p';          d = '断电，需要重新上电' }
+  }
+  $it = $map[$m]
+  if (-not $it) { OutL "未知启动模式：$m" 'e'; return $false }
+
+  Banner ('高级启动 · ' + $it.t)
+  Prog 20 '检查连接'
+  Prog 60 ('发送 ' + $it.c)
+  OutL ('执行 adb 命令：' + $it.c)
+  $o = ''
+  try { $o = (& $Cfg.Adb -s $Cfg.Serial shell $it.c 2>&1 | Out-String).Trim() }
+  catch { $o = $_.Exception.Message }
+  if ($o) { OutL $o }
+  Start-Sleep -Milliseconds 900
+
+  Prog 90 '确认设备状态'
+  $d = (& $Cfg.Adb devices 2>&1 | Out-String)
+  if ($m -eq 'off') {
+    OutL '已发送关机指令，盒子会断电' 's'
+  } elseif ($d -match ([regex]::Escape($Cfg.Serial) + '\s+device')) {
+    OutL '设备仍在线，指令已被接受' 'i'
+  } else {
+    OutL '设备已离线，说明重启指令生效' 's'
+  }
+  Prog 100 ($it.t + ' 指令已发送')
+  Banner ($it.t + ' 指令已发送')
+  return $true
+}
+
 function DoEnv {
   Banner '环境检测'
   Prog 5 '连接盒子'
@@ -700,6 +736,7 @@ try {
     'recovery' { if (LinkCheck) { $script:Res = DoRecovery } }
     'system'   { if (LinkCheck) { $script:Res = DoSystem } }
     'restore'  { if (LinkCheck) { $script:Res = DoRestore } }
+    'boot'     { if (LinkCheck) { $script:Res = DoBoot } }
     'full'     { $script:Res = DoFull }
   }
 } catch {
@@ -718,54 +755,451 @@ try {
 '@
 
 # ============ 界面 ============
+$script:DevFile = Join-Path $script:Root 'devices.txt'
+$script:Devices = @()
+$script:DevIdx = 0
+
+function Load-Devices {
+  $script:Devices = @()
+  if (Test-Path $script:DevFile) {
+    foreach ($ln in (Get-Content $script:DevFile -Encoding Default)) {
+      if ($ln -match '^\s*([^|]+)\|(.+)\s*$') {
+        $script:Devices += @{ Name = $matches[1].Trim(); Serial = $matches[2].Trim() }
+      }
+    }
+  }
+  if ($script:Devices.Count -eq 0) {
+    $script:Devices = @(@{ Name = '我的盒子'; Serial = $cfg.Serial })
+    Save-Devices
+  }
+  $hit = $false
+  foreach ($d in $script:Devices) { if ($d.Serial -eq $cfg.Serial) { $hit = $true } }
+  if (-not $hit -and $cfg.Serial) {
+    $script:Devices = @(@{ Name = '当前设备'; Serial = $cfg.Serial }) + $script:Devices
+    Save-Devices
+  }
+}
+
+function Save-Devices {
+  $out = @()
+  foreach ($d in $script:Devices) { $out += ($d.Name + '|' + $d.Serial) }
+  try {
+    [System.IO.File]::WriteAllText($script:DevFile, (($out -join "`r`n") + "`r`n"), [System.Text.Encoding]::Default)
+  } catch { }
+}
+
+function Find-DevIdx([string]$serial) {
+  for ($i = 0; $i -lt $script:Devices.Count; $i++) {
+    if ($script:Devices[$i].Serial -eq $serial) { return $i }
+  }
+  return 0
+}
+
+function Show-DevDialog([string]$title, [string]$n0, [string]$ip0) {
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = $title
+  $dlg.ClientSize = New-Object System.Drawing.Size(420, 200)
+  $dlg.FormBorderStyle = 'FixedDialog'
+  $dlg.StartPosition = 'CenterParent'
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.ShowInTaskbar = $false
+  $dlg.BackColor = Col '#141A23'
+  $dlg.ForeColor = Col '#E7EBF2'
+  $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+
+  $la = New-Object System.Windows.Forms.Label
+  $la.Text = '设备名称'
+  $la.AutoSize = $true
+  $la.ForeColor = Col '#8B95A7'
+  $la.Location = New-Object System.Drawing.Point(24, 26)
+  $dlg.Controls.Add($la)
+
+  $ta = New-Object System.Windows.Forms.TextBox
+  $ta.Text = $n0
+  $ta.Location = New-Object System.Drawing.Point(96, 23)
+  $ta.Size = New-Object System.Drawing.Size(286, 26)
+  $dlg.Controls.Add($ta)
+
+  $lb = New-Object System.Windows.Forms.Label
+  $lb.Text = '设备地址'
+  $lb.AutoSize = $true
+  $lb.ForeColor = Col '#8B95A7'
+  $lb.Location = New-Object System.Drawing.Point(24, 70)
+  $dlg.Controls.Add($lb)
+
+  $tb = New-Object System.Windows.Forms.TextBox
+  $tb.Text = $ip0
+  $tb.Location = New-Object System.Drawing.Point(96, 67)
+  $tb.Size = New-Object System.Drawing.Size(286, 26)
+  $dlg.Controls.Add($tb)
+
+  $lc = New-Object System.Windows.Forms.Label
+  $lc.Text = '格式：IP:5555，例如 192.168.3.185:5555'
+  $lc.AutoSize = $true
+  $lc.ForeColor = Col '#6C7688'
+  $lc.Location = New-Object System.Drawing.Point(96, 96)
+  $dlg.Controls.Add($lc)
+
+  $ok = New-Object System.Windows.Forms.Button
+  $ok.Text = '确定'
+  $ok.Size = New-Object System.Drawing.Size(96, 32)
+  $ok.Location = New-Object System.Drawing.Point(196, 146)
+  $ok.FlatStyle = 'Flat'
+  $ok.FlatAppearance.BorderColor = Col '#2A323F'
+  $ok.BackColor = Col '#222A36'
+  $ok.ForeColor = Col '#E7EBF2'
+  $ok.DialogResult = 'OK'
+  $dlg.Controls.Add($ok)
+
+  $cc = New-Object System.Windows.Forms.Button
+  $cc.Text = '取消'
+  $cc.Size = New-Object System.Drawing.Size(96, 32)
+  $cc.Location = New-Object System.Drawing.Point(300, 146)
+  $cc.FlatStyle = 'Flat'
+  $cc.FlatAppearance.BorderColor = Col '#2A323F'
+  $cc.BackColor = Col '#1A2029'
+  $cc.ForeColor = Col '#8B95A7'
+  $cc.DialogResult = 'Cancel'
+  $dlg.Controls.Add($cc)
+
+  $dlg.AcceptButton = $ok
+  $dlg.CancelButton = $cc
+
+  $r = $dlg.ShowDialog()
+  $res = $null
+  if ("$r" -eq 'OK') {
+    $nm = $ta.Text.Trim()
+    $ip = $tb.Text.Trim()
+    if (-not $nm) { $nm = '未命名设备' }
+    if ($ip -notmatch '^[0-9A-Za-z_\.\-]+(:[0-9]+)?$') {
+      $null = [System.Windows.Forms.MessageBox]::Show('地址格式不对，应形如 192.168.3.185:5555', '地址无效', 'OK', 'Warning')
+    } else {
+      if ($ip -notmatch ':') { $ip = $ip + ':5555' }
+      $res = @{ Name = $nm; Serial = $ip }
+    }
+  }
+  $dlg.Dispose()
+  return $res
+}
+
+function Show-BootDialog {
+  $script:BootPick = ''
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = '高级启动'
+  $dlg.ClientSize = New-Object System.Drawing.Size(520, 380)
+  $dlg.FormBorderStyle = 'FixedDialog'
+  $dlg.StartPosition = 'CenterParent'
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.ShowInTaskbar = $false
+  $dlg.BackColor = Col '#141A23'
+  $dlg.ForeColor = Col '#E7EBF2'
+  $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+
+  $ti = New-Object System.Windows.Forms.Label
+  $ti.Text = '不写任何分区，只发 adb 重启指令'
+  $ti.AutoSize = $true
+  $ti.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10, [System.Drawing.FontStyle]::Bold)
+  $ti.ForeColor = Col '#E7EBF2'
+  $ti.Location = New-Object System.Drawing.Point(24, 18)
+  $dlg.Controls.Add($ti)
+
+  $sub = New-Object System.Windows.Forms.Label
+  $sub.Text = "断开后要重新点【环境检测】才能再连上"
+  $sub.AutoSize = $true
+  $sub.ForeColor = Col '#6C7688'
+  $sub.Location = New-Object System.Drawing.Point(24, 46)
+  $dlg.Controls.Add($sub)
+
+  $opts = @(
+    @{ m = 'system';     t = '重启系统';           d = '正常重启，回到当前系统' },
+    @{ m = 'recovery';   t = '重启到 recovery';    d = '这台 uboot 不认 misc 标记，多半无效' },
+    @{ m = 'bootloader'; t = '重启到 bootloader';  d = '进 uboot / fastboot 引导层' },
+    @{ m = 'fastboot';   t = '重启到 fastboot';    d = 'u-boot 支持时才进 fastboot' },
+    @{ m = 'off';        t = '关机';               d = '断电，需要重新插电开机' }
+  )
+
+  $y = 74
+  foreach ($o in $opts) {
+    $mm = $o.m
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = '   ' + $o.t
+    $b.Size = New-Object System.Drawing.Size(220, 38)
+    $b.Location = New-Object System.Drawing.Point(24, $y)
+    $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderSize = 1
+    $b.FlatAppearance.BorderColor = Col '#2A323F'
+    $b.FlatAppearance.MouseOverBackColor = Col '#222A36'
+    $b.BackColor = Col '#1A2029'
+    $b.ForeColor = Col '#E7EBF2'
+    $b.TextAlign = 'MiddleLeft'
+    $b.Cursor = 'Hand'
+    $b.Add_Click({
+      $script:BootPick = $mm
+      $dlg.Close()
+    }.GetNewClosure())
+    $dlg.Controls.Add($b)
+
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $o.d
+    $l.AutoSize = $false
+    $l.Size = New-Object System.Drawing.Size(250, 38)
+    $l.Location = New-Object System.Drawing.Point(254, ($y + 2))
+    $l.TextAlign = 'MiddleLeft'
+    $l.ForeColor = Col '#7B8496'
+    $dlg.Controls.Add($l)
+
+    $y += 46
+  }
+
+  $cl = New-Object System.Windows.Forms.Button
+  $cl.Text = '关闭'
+  $cl.Size = New-Object System.Drawing.Size(96, 30)
+  $cl.Location = New-Object System.Drawing.Point(400, 332)
+  $cl.FlatStyle = 'Flat'
+  $cl.FlatAppearance.BorderColor = Col '#2A323F'
+  $cl.BackColor = Col '#1A2029'
+  $cl.ForeColor = Col '#8B95A7'
+  $cl.DialogResult = 'Cancel'
+  $dlg.Controls.Add($cl)
+  $dlg.CancelButton = $cl
+
+  $null = $dlg.ShowDialog()
+  $dlg.Dispose()
+  return $script:BootPick
+}
+
+function Get-PackInfo([string]$p) {
+  $r = @{ Ok = $false; Boot = $false; Logo = $false; Rec = $false; SysN = 0; SysB = 0; BootB = 0; LogoB = 0; RecB = 0; Err = '' }
+  try {
+    $z = [System.IO.Compression.ZipFile]::OpenRead($p)
+    foreach ($e in $z.Entries) {
+      $n = $e.FullName -replace '\\', '/'
+      if ($n -match '^boot\.img$') {
+        $r.Boot = $true; $r.BootB = $e.Length
+      } elseif ($n -match '^logo\.img$') {
+        $r.Logo = $true; $r.LogoB = $e.Length
+      } elseif ($n -match '^recovery\.img$') {
+        $r.Rec = $true; $r.RecB = $e.Length
+      } elseif ($n -match '^system/') {
+        $r.SysN++
+        $r.SysB += $e.Length
+      }
+    }
+    $z.Dispose()
+    $r.Ok = $true
+  } catch {
+    $r.Err = $_.Exception.Message
+  }
+  return $r
+}
+
+function Show-PackDialog([string]$path) {
+  $i = Get-PackInfo $path
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = '刷机包已读取'
+  $dlg.ClientSize = New-Object System.Drawing.Size(560, 460)
+  $dlg.FormBorderStyle = 'FixedDialog'
+  $dlg.StartPosition = 'CenterParent'
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.ShowInTaskbar = $false
+  $dlg.BackColor = Col '#141A23'
+  $dlg.ForeColor = Col '#E7EBF2'
+  $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+
+  $ti = New-Object System.Windows.Forms.Label
+  $ti.Text = (Split-Path -Leaf $path)
+  $ti.AutoSize = $false
+  $ti.Size = New-Object System.Drawing.Size(512, 24)
+  $ti.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10, [System.Drawing.FontStyle]::Bold)
+  $ti.ForeColor = Col '#4C8DFF'
+  $ti.Location = New-Object System.Drawing.Point(24, 18)
+  $dlg.Controls.Add($ti)
+
+  $box = New-Object System.Windows.Forms.Label
+  $box.AutoSize = $false
+  $box.Size = New-Object System.Drawing.Size(512, 250)
+  $box.Location = New-Object System.Drawing.Point(24, 52)
+  $box.ForeColor = Col '#C9D2E0'
+  $box.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+
+  $mb = { param($v) [math]::Round($v / 1048576.0, 1) }
+  $lines = @()
+  $lines += ('包大小：' + [math]::Round((Get-Item $path).Length / 1048576.0, 1) + ' MB')
+  $lines += ''
+  if ($i.Ok) {
+    if ($i.Boot) { $lines += ('  boot.img      ' + $i.BootB + ' 字节（' + (& $mb $i.BootB) + ' MB）') } else { $lines += '  boot.img      没有' }
+    if ($i.Logo) { $lines += ('  logo.img      ' + $i.LogoB + ' 字节（' + (& $mb $i.LogoB) + ' MB）') } else { $lines += '  logo.img      没有' }
+    if ($i.Rec)  { $lines += ('  recovery.img  ' + $i.RecB + ' 字节（' + (& $mb $i.RecB) + ' MB）') } else { $lines += '  recovery.img  没有' }
+    $lines += ('  system/       ' + $i.SysN + ' 个文件，解压后 ' + (& $mb $i.SysB) + ' MB')
+    $lines += ''
+    if ($i.SysB -gt 0) {
+      if ($i.SysB -gt 616038400) {
+        $lines += '注意：system 超过 587.5MB，直接覆盖会塞不下 /system'
+      }
+    }
+    if (-not $i.Boot) { $lines += '这个包里没有 boot.img，只能部署 system' }
+  } else {
+    $lines += '包读不了：' + $i.Err
+  }
+  $box.Text = ($lines -join "`r`n")
+  $dlg.Controls.Add($box)
+
+  $hint = New-Object System.Windows.Forms.Label
+  $hint.Text = '选一个开始，或者先只保存路径'
+  $hint.AutoSize = $true
+  $hint.ForeColor = Col '#6C7688'
+  $hint.Location = New-Object System.Drawing.Point(24, 306)
+  $dlg.Controls.Add($hint)
+
+  $script:PackChoice = ''
+
+  if ($i.Boot) {
+    $b1 = New-Object System.Windows.Forms.Button
+    $b1.Text = '一键完整刷机'
+    $b1.Size = New-Object System.Drawing.Size(168, 40)
+    $b1.Location = New-Object System.Drawing.Point(24, 336)
+    $b1.FlatStyle = 'Flat'
+    $b1.FlatAppearance.BorderSize = 1
+    $b1.FlatAppearance.BorderColor = Col '#FF5D62'
+    $b1.BackColor = Col '#241A1C'
+    $b1.ForeColor = Col '#FFD5D7'
+    $b1.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+    $b1.Cursor = 'Hand'
+    $b1.Add_Click({ $script:PackChoice = 'full'; $dlg.Close() }.GetNewClosure())
+    $dlg.Controls.Add($b1)
+
+    $b2 = New-Object System.Windows.Forms.Button
+    $b2.Text = '只刷 boot + logo'
+    $b2.Size = New-Object System.Drawing.Size(168, 40)
+    $b2.Location = New-Object System.Drawing.Point(200, 336)
+    $b2.FlatStyle = 'Flat'
+    $b2.FlatAppearance.BorderSize = 1
+    $b2.FlatAppearance.BorderColor = Col '#2A323F'
+    $b2.BackColor = Col '#1A2029'
+    $b2.ForeColor = Col '#E7EBF2'
+    $b2.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+    $b2.Cursor = 'Hand'
+    $b2.Add_Click({ $script:PackChoice = 'bootlogo'; $dlg.Close() }.GetNewClosure())
+    $dlg.Controls.Add($b2)
+  }
+
+  $b3 = New-Object System.Windows.Forms.Button
+  $b3.Text = '先只保存'
+  $b3.Size = New-Object System.Drawing.Size(140, 40)
+  $b3.Location = New-Object System.Drawing.Point(396, 336)
+  $b3.FlatStyle = 'Flat'
+  $b3.FlatAppearance.BorderSize = 1
+  $b3.FlatAppearance.BorderColor = Col '#2A323F'
+  $b3.BackColor = Col '#1A2029'
+  $b3.ForeColor = Col '#8B95A7'
+  $b3.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+  $b3.Cursor = 'Hand'
+  $b3.DialogResult = 'Cancel'
+  $dlg.Controls.Add($b3)
+  $dlg.CancelButton = $b3
+
+  $null = $dlg.ShowDialog()
+  $dlg.Dispose()
+  return $script:PackChoice
+}
+
+# ---------- 主窗口 ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.8'
-$form.ClientSize = New-Object System.Drawing.Size(984, 668)
-$form.MinimumSize = New-Object System.Drawing.Size(860, 600)
+$form.Text = 'CM201-2 刷机工具  v3.0'
+$form.ClientSize = New-Object System.Drawing.Size(1180, 820)
+$form.MinimumSize = New-Object System.Drawing.Size(1040, 790)
 $form.StartPosition = 'CenterScreen'
-$form.BackColor = Col '#17171A'
-$form.ForeColor = Col '#E8E8EA'
+$form.BackColor = Col '#0E1116'
+$form.ForeColor = Col '#E7EBF2'
 $form.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
 
 $hdr = New-Object System.Windows.Forms.Panel
-$hdr.BackColor = Col '#1F1F24'
+$hdr.BackColor = Col '#141A23'
 
 $lblTitle = New-Object System.Windows.Forms.Label
 $lblTitle.Text = 'CM201-2 刷机工具'
-$lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei', 17, [System.Drawing.FontStyle]::Bold)
-$lblTitle.ForeColor = Col '#F5F5F7'
+$lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei', 18, [System.Drawing.FontStyle]::Bold)
+$lblTitle.ForeColor = Col '#F3F6FB'
 $lblTitle.AutoSize = $true
-$lblTitle.Location = New-Object System.Drawing.Point(24, 14)
+$lblTitle.Location = New-Object System.Drawing.Point(24, 12)
 $hdr.Controls.Add($lblTitle)
 
 $lblSub = New-Object System.Windows.Forms.Label
 $lblSub.Text = 'Hi3798MV300  ·  8GB eMMC  ·  纯 adb 直写分区'
 $lblSub.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$lblSub.ForeColor = Col '#7C7C85'
+$lblSub.ForeColor = Col '#6C7688'
 $lblSub.AutoSize = $true
-$lblSub.Location = New-Object System.Drawing.Point(26, 48)
+$lblSub.Location = New-Object System.Drawing.Point(26, 50)
 $hdr.Controls.Add($lblSub)
+
+$lblDev = New-Object System.Windows.Forms.Label
+$lblDev.Text = '设备'
+$lblDev.AutoSize = $false
+$lblDev.Size = New-Object System.Drawing.Size(36, 26)
+$lblDev.TextAlign = 'MiddleLeft'
+$lblDev.ForeColor = Col '#8B95A7'
+$lblDev.Location = New-Object System.Drawing.Point(24, 76)
+$hdr.Controls.Add($lblDev)
+
+$cmbDev = New-Object System.Windows.Forms.ComboBox
+$cmbDev.DropDownStyle = 'DropDownList'
+$cmbDev.FlatStyle = 'Flat'
+$cmbDev.BackColor = Col '#1A2029'
+$cmbDev.ForeColor = Col '#E7EBF2'
+$cmbDev.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$cmbDev.Location = New-Object System.Drawing.Point(64, 74)
+$cmbDev.Size = New-Object System.Drawing.Size(300, 26)
+$hdr.Controls.Add($cmbDev)
+
+$btnDevAdd = New-Object System.Windows.Forms.Button
+$btnDevAdd.Text = '＋ 添加设备'
+$btnDevAdd.Size = New-Object System.Drawing.Size(112, 28)
+$btnDevAdd.FlatStyle = 'Flat'
+$btnDevAdd.FlatAppearance.BorderSize = 1
+$btnDevAdd.FlatAppearance.BorderColor = Col '#2A323F'
+$btnDevAdd.FlatAppearance.MouseOverBackColor = Col '#222A36'
+$btnDevAdd.BackColor = Col '#1A2029'
+$btnDevAdd.ForeColor = Col '#A9B3C4'
+$btnDevAdd.Location = New-Object System.Drawing.Point(372, 73)
+$btnDevAdd.Cursor = 'Hand'
+$hdr.Controls.Add($btnDevAdd)
+
+$btnDevDel = New-Object System.Windows.Forms.Button
+$btnDevDel.Text = '删除'
+$btnDevDel.Size = New-Object System.Drawing.Size(64, 28)
+$btnDevDel.FlatStyle = 'Flat'
+$btnDevDel.FlatAppearance.BorderSize = 1
+$btnDevDel.FlatAppearance.BorderColor = Col '#2A323F'
+$btnDevDel.FlatAppearance.MouseOverBackColor = Col '#222A36'
+$btnDevDel.BackColor = Col '#1A2029'
+$btnDevDel.ForeColor = Col '#8B95A7'
+$btnDevDel.Location = New-Object System.Drawing.Point(442, 73)
+$btnDevDel.Cursor = 'Hand'
+$hdr.Controls.Add($btnDevDel)
 
 $lblDot = New-Object System.Windows.Forms.Label
 $lblDot.Text = [char]0x25CF
 $lblDot.Font = New-Object System.Drawing.Font('Segoe UI', 12)
-$lblDot.ForeColor = Col '#6B6B72'
+$lblDot.ForeColor = Col '#6B7280'
 $lblDot.AutoSize = $true
 $hdr.Controls.Add($lblDot)
 
 $lblConn = New-Object System.Windows.Forms.Label
 $lblConn.Text = '未连接'
 $lblConn.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$lblConn.ForeColor = Col '#9A9AA2'
+$lblConn.ForeColor = Col '#8B95A7'
 $lblConn.AutoSize = $true
 $hdr.Controls.Add($lblConn)
 
 $nav = New-Object System.Windows.Forms.Panel
-$nav.BackColor = Col '#1B1B1F'
+$nav.BackColor = Col '#11151C'
 
 $log = New-Object System.Windows.Forms.RichTextBox
-$log.BackColor = Col '#111114'
-$log.ForeColor = Col '#D6D6DA'
+$log.BackColor = Col '#0B0E13'
+$log.ForeColor = Col '#D5DBE5'
 $log.BorderStyle = 'None'
 $log.Font = New-Object System.Drawing.Font('Consolas', 9.5)
 $log.ReadOnly = $true
@@ -774,29 +1208,29 @@ $log.ScrollBars = 'Both'
 $log.DetectUrls = $false
 
 $progBg = New-Object System.Windows.Forms.Panel
-$progBg.BackColor = Col '#1A1A1E'
+$progBg.BackColor = Col '#171D26'
 
 $progFill = New-Object System.Windows.Forms.Panel
-$progFill.BackColor = Col '#3B82F6'
+$progFill.BackColor = Col '#4C8DFF'
 $progFill.Location = New-Object System.Drawing.Point(0, 0)
-$progFill.Size = New-Object System.Drawing.Size(0, 6)
+$progFill.Size = New-Object System.Drawing.Size(0, 8)
 $progBg.Controls.Add($progFill)
 
 $status = New-Object System.Windows.Forms.Panel
-$status.BackColor = Col '#1F1F24'
+$status.BackColor = Col '#141A23'
 
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = '  就绪'
 $lblStatus.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$lblStatus.ForeColor = Col '#9A9AA2'
+$lblStatus.ForeColor = Col '#8B95A7'
 $lblStatus.AutoSize = $false
 $lblStatus.TextAlign = 'MiddleLeft'
 $status.Controls.Add($lblStatus)
 
 $lblZip = New-Object System.Windows.Forms.Label
-$lblZip.Text = '刷机包：自动搜索'
+$lblZip.Text = '包：自动搜索'
 $lblZip.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$lblZip.ForeColor = Col '#7C7C85'
+$lblZip.ForeColor = Col '#6C7688'
 $lblZip.AutoSize = $false
 $lblZip.TextAlign = 'MiddleRight'
 $status.Controls.Add($lblZip)
@@ -812,234 +1246,105 @@ $script:RecHl = @{ btn = $null; flash = $false }
 $script:Pct = 0
 $script:LastMsg = ''
 
-$acts = @(
-  @{ k = 'env';      t = '环境检测';        c = '#3B82F6' },
-  @{ k = 'full';     t = '一键完整刷机';    c = '#EF4444' },
-  @{ k = 'bootlogo'; t = '只刷 boot + logo'; c = '#DADADE' },
-  @{ k = 'recovery'; t = '只刷 recovery';   c = '#DADADE' },
-  @{ k = 'system';   t = '只部署 system';   c = '#DADADE' },
-  @{ k = 'backup';   t = '备份全部分区';    c = '#22C55E' },
-  @{ k = 'restore';  t = '回滚';            c = '#F59E0B' }
-)
-
-$y = 12
-foreach ($a in $acts) {
+function New-SideBtn([string]$text, [string]$tag, [string]$fg, [int]$h, [string]$bg) {
   $b = New-Object System.Windows.Forms.Button
-  $b.Text = "   $($a.t)"
-  $b.Tag = $a.k
-  $b.Size = New-Object System.Drawing.Size(172, 38)
-  $b.Location = New-Object System.Drawing.Point(12, $y)
+  $b.Text = ('   ' + $text)
+  $b.Tag = $tag
+  $b.Size = New-Object System.Drawing.Size(224, $h)
   $b.FlatStyle = 'Flat'
   $b.FlatAppearance.BorderSize = 1
-  $b.FlatAppearance.BorderColor = Col '#33333A'
-  $b.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
-  $b.BackColor = Col '#24242A'
-  $b.ForeColor = Col $a.c
+  $b.FlatAppearance.BorderColor = Col '#2A323F'
+  $b.FlatAppearance.MouseOverBackColor = Col '#222A36'
+  $b.BackColor = Col $bg
+  $b.ForeColor = Col $fg
   $b.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
   $b.TextAlign = 'MiddleLeft'
   $b.Cursor = 'Hand'
-  $kk = $a.k
-  if ($kk -eq 'recovery') { $script:RecHl.btn = $b }
-  $b.Add_Click({ Start-CmTask $kk }.GetNewClosure())
+  $kk = $tag
+  if ($tag -eq 'bootx') {
+    $b.Add_Click({
+      if ($script:Job) { return }
+      $m = Show-BootDialog
+      if ($m) {
+        $script:cfg.BootMode = $m
+        Start-CmTask -act 'boot' -Prepared
+      }
+    })
+  } else {
+    $b.Add_Click({ Start-CmTask $kk }.GetNewClosure())
+  }
   $nav.Controls.Add($b)
   $script:NavButtons += $b
-  $y += 44
+  return $b
 }
 
-$lblPick = New-Object System.Windows.Forms.Label
-$lblPick.Text = '↓ 以下三项只保存设置，不会刷机'
-$lblPick.Font = New-Object System.Drawing.Font('Microsoft YaHei', 8)
-$lblPick.ForeColor = Col '#6E6E78'
-$lblPick.AutoSize = $false
-$lblPick.TextAlign = 'MiddleLeft'
-$nav.Controls.Add($lblPick)
+function Add-SideTitle([string]$t, [int]$y) {
+  $l = New-Object System.Windows.Forms.Label
+  $l.Text = $t
+  $l.AutoSize = $false
+  $l.Size = New-Object System.Drawing.Size(224, 18)
+  $l.TextAlign = 'MiddleLeft'
+  $l.ForeColor = Col '#5D6675'
+  $l.Font = New-Object System.Drawing.Font('Microsoft YaHei', 8)
+  $l.Location = New-Object System.Drawing.Point(12, $y)
+  $nav.Controls.Add($l)
+  return $l
+}
 
-$btnZip = New-Object System.Windows.Forms.Button
-$btnZip.Text = '   选择刷机包'
-$btnZip.Size = New-Object System.Drawing.Size(172, 28)
-$btnZip.FlatStyle = 'Flat'
-$btnZip.FlatAppearance.BorderSize = 1
-$btnZip.FlatAppearance.BorderColor = Col '#33333A'
-$btnZip.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
-$btnZip.BackColor = Col '#202026'
-$btnZip.ForeColor = Col '#8C8C95'
-$btnZip.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$btnZip.TextAlign = 'MiddleLeft'
-$btnZip.Cursor = 'Hand'
-$btnZip.Add_Click({
-  $dlg = New-Object System.Windows.Forms.OpenFileDialog
-  $dlg.Title = '选择刷机包 update.zip'
-  $dlg.Filter = '刷机包 (*.zip)|*.zip|所有文件 (*.*)|*.*'
-  try { $dlg.InitialDirectory = $script:Root } catch { }
-  if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    $script:cfg.Zip = $dlg.FileName
-    Save-Cfg
-    Update-InfoLabel
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|刷机包已指定：$($dlg.FileName)"
-    Set-Stat '刷机包已更新' 's'
-  }
-})
-$nav.Controls.Add($btnZip)
+$script:TitleWrite = Add-SideTitle '刷写 · 会改分区，先备份' 118
+$btnFull = New-SideBtn '一键完整刷机' 'full' '#FF8A8E' 32 '#241A1C'
+$btnLogoL = New-SideBtn '只刷 boot + logo' 'bootlogo' '#E7EBF2' 32 '#1A2029'
+$btnRecF = New-SideBtn '只刷 recovery' 'recovery' '#E7EBF2' 32 '#1A2029'
+$btnSys = New-SideBtn '只部署 system' 'system' '#E7EBF2' 32 '#1A2029'
+$script:RecHl.btn = $btnRecF
 
-$btnRec = New-Object System.Windows.Forms.Button
-$btnRec.Text = '   选择 rec 镜像'
-$btnRec.Size = New-Object System.Drawing.Size(172, 28)
-$btnRec.FlatStyle = 'Flat'
-$btnRec.FlatAppearance.BorderSize = 1
-$btnRec.FlatAppearance.BorderColor = Col '#33333A'
-$btnRec.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
-$btnRec.BackColor = Col '#202026'
-$btnRec.ForeColor = Col '#8C8C95'
-$btnRec.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$btnRec.TextAlign = 'MiddleLeft'
-$btnRec.Cursor = 'Hand'
-$btnRec.Add_Click({
-  $dlg = New-Object System.Windows.Forms.OpenFileDialog
-  $dlg.Title = '选择 recovery.img'
-  $dlg.Filter = '镜像文件 (*.img)|*.img|所有文件 (*.*)|*.*'
-  try { $dlg.InitialDirectory = $script:Payload } catch { }
-  if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    $f = $dlg.FileName
-    $fi = Get-Item $f
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|校验 rec 镜像"
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|文件：$f"
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|大小：$($fi.Length) 字节"
-    $bad = $false
-    if ($fi.Length -gt 16777216) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|超过 16MB，recovery 分区装不下"; $bad = $true }
-    if ($fi.Length -lt 4194304)  { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|小于 4MB，不像 recovery 镜像"; $bad = $true }
-    if (-not $bad) {
-      $fs = [System.IO.File]::OpenRead($f)
-      $buf = New-Object byte[] 64
-      $null = $fs.Read($buf, 0, 64)
-      $fs.Close()
-      $a8 = [System.Text.Encoding]::ASCII.GetString($buf, 0, 8)
-      $u32 = [BitConverter]::ToUInt32($buf, 0)
-      if ($a8.StartsWith('ANDROID!')) {
-        Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：Android boot 镜像（ANDROID!）"
-      } elseif ($u32 -eq 0x27051956) {
-        Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：uImage（0x27051956）"
-      } else {
-        Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|文件头既不是 ANDROID! 也不是 uImage，多半不是 rec 镜像"
-        $bad = $true
-      }
-      if (-not $bad) {
-        $k = ''
-        try {
-          $bytes = [System.IO.File]::ReadAllBytes($f)
-          $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
-          $m = [regex]::Match($txt, 'Linux-[0-9A-Za-z_.]+')
-          if ($m.Success) { $k = $m.Value }
-        } catch { }
-        if ($k) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|内核：$k" }
-        else    { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|读不出内核串" }
-        $rk = ''
-        $rb = Join-Path $script:BackupDir 'bak_recovery.img'
-        if (Test-Path $rb) {
-          try {
-            $bb = [System.IO.File]::ReadAllBytes($rb)
-            $tt = [System.Text.Encoding]::ASCII.GetString($bb)
-            $mm = [regex]::Match($tt, 'Linux-[0-9A-Za-z_.]+')
-            if ($mm.Success) { $rk = $mm.Value }
-          } catch { }
-        }
-        if ($rk) {
-          Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|原机 rec 内核：$rk"
-          if ($k -and ($k -ne $rk)) {
-            Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|内核和原机不一致，刷进去可能起不来，确认机型再动手"
-          } elseif ($k) {
-            Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|内核一致，可以刷"
-          }
-        }
-        $md5 = (Get-FileHash -Algorithm MD5 -Path $f).Hash.ToLower()
-        Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|MD5：$md5"
-      }
-    }
-    if ($bad) {
-      Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|这个文件不建议刷，未记录"
-      Set-Stat 'rec 镜像不合格' 'e'
-      return
-    }
-    $script:cfg.CustomRec = $f
-    Save-Cfg
-    Update-InfoLabel
-    $tx = Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已指定 rec 镜像：$f"
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|校验通过，可以直接刷"
-    $go = [System.Windows.Forms.MessageBox]::Show(
-      ("镜像已读取完毕，包含：`n`n" +
-       "文件：$([System.IO.Path]::GetFileName($f))`n" +
-       "大小：$((Get-Item $f).Length) 字节`n`n" +
-       "现在立刻写入 recovery 分区吗？`n`n" +
-       "选【是】→ 马上开始刷（会再问一次确认）`n" +
-       "选【否】→ 只保存下来，等会儿自己点右边【只刷 recovery】"),
-      'rec 镜像已就绪', 'YesNo', 'Question')
-    if ("$go" -eq 'Yes') {
-      Start-CmTask -act 'recovery' -Prepared
-    } else {
-      $script:RecHl.flash = $true
-      Set-Stat '已保存，点右侧【只刷 recovery】开始' 'w'
-    }
-  }
-})
-$nav.Controls.Add($btnRec)
+$script:TitleFix = Add-SideTitle '维护' 292
+$btnEnv = New-SideBtn '环境检测' 'env' '#6FA8FF' 32 '#1A2029'
+$btnBak = New-SideBtn '备份全部分区' 'backup' '#5BD98C' 32 '#1A2029'
+$btnRst = New-SideBtn '回滚到备份' 'restore' '#F7B955' 32 '#1A2029'
 
-$btnCfg = New-Object System.Windows.Forms.Button
-$btnCfg.Text = '   配置文件'
-$btnCfg.Size = New-Object System.Drawing.Size(172, 30)
-$btnCfg.FlatStyle = 'Flat'
-$btnCfg.FlatAppearance.BorderSize = 1
-$btnCfg.FlatAppearance.BorderColor = Col '#33333A'
-$btnCfg.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
-$btnCfg.BackColor = Col '#202026'
-$btnCfg.ForeColor = Col '#8C8C95'
-$btnCfg.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$btnCfg.TextAlign = 'MiddleLeft'
-$btnCfg.Cursor = 'Hand'
-$btnCfg.Add_Click({ Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $script:CfgPath + '"') })
-$nav.Controls.Add($btnCfg)
-
-$btnBak = New-Object System.Windows.Forms.Button
-$btnBak.Text = '   打开备份夹'
-$btnBak.Size = New-Object System.Drawing.Size(172, 30)
-$btnBak.FlatStyle = 'Flat'
-$btnBak.FlatAppearance.BorderSize = 1
-$btnBak.FlatAppearance.BorderColor = Col '#33333A'
-$btnBak.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
-$btnBak.BackColor = Col '#202026'
-$btnBak.ForeColor = Col '#8C8C95'
-$btnBak.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$btnBak.TextAlign = 'MiddleLeft'
-$btnBak.Cursor = 'Hand'
-$btnBak.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:BackupDir + '"') })
-$nav.Controls.Add($btnBak)
+$btnBoot = New-SideBtn '高级启动' 'bootx' '#A9B3C4' 30 '#1A2029'
+$btnZip = New-SideBtn '选择刷机包' 'zip' '#A9B3C4' 30 '#151A22'
+$btnRec = New-SideBtn '选择 rec 镜像' 'rec' '#A9B3C4' 30 '#151A22'
+$btnCfg = New-SideBtn '配置文件' 'cfg' '#8B95A7' 30 '#151A22'
+$btnBakD = New-SideBtn '打开备份夹' 'bakdir' '#8B95A7' 30 '#151A22'
 
 function Layout-Ui {
   $w = $form.ClientSize.Width
   $h = $form.ClientSize.Height
-  $hdr.SetBounds(0, 0, $w, 76)
-  $status.SetBounds(0, ($h - 36), $w, 36)
-  $progBg.SetBounds(0, ($h - 42), $w, 6)
-  $nav.SetBounds(0, 76, 196, ($h - 118))
+  $hdr.SetBounds(0, 0, $w, 112)
+  $status.SetBounds(0, ($h - 42), $w, 42)
+  $progBg.SetBounds(0, ($h - 50), $w, 8)
+  $nav.SetBounds(0, 112, 248, ($h - 154))
 
-  $log.SetBounds(204, 84, ($w - 212), ($h - 126))
+  $log.SetBounds(264, 124, ($w - 280), ($h - 190))
   Set-ProgFill $script:Pct
 
-  $lblDot.Location = New-Object System.Drawing.Point(($w - 130), 24)
-  $lblConn.Location = New-Object System.Drawing.Point(($w - 112), 27)
+  $lblDot.Location = New-Object System.Drawing.Point(($w - 104), 22)
+  $lblConn.Location = New-Object System.Drawing.Point(($w - 88), 26)
 
-  $nh = $h - 118
-  $lblPick.SetBounds(12, ($nh - 162), 172, 20)
-  $btnBak.SetBounds(12, ($nh - 36), 172, 28)
-  $btnCfg.SetBounds(12, ($nh - 70), 172, 28)
-  $btnRec.SetBounds(12, ($nh - 104), 172, 28)
-  $btnZip.SetBounds(12, ($nh - 138), 172, 28)
+  $nh = $h - 154
+  $btnBakD.SetBounds(12, ($nh - 32), 224, 30)
+  $btnCfg.SetBounds(12, ($nh - 68), 224, 30)
+  $btnRec.SetBounds(12, ($nh - 104), 224, 30)
+  $btnZip.SetBounds(12, ($nh - 140), 224, 30)
+  $btnBoot.SetBounds(12, ($nh - 176), 224, 30)
 
-  $sw = [int]($w * 0.55)
-  $lblStatus.SetBounds(0, 0, $sw, 36)
-  $lblZip.SetBounds($sw, 0, ($w - $sw - 14), 36)
+  $y = 140
+  $btnFull.SetBounds(12, $y, 224, 32); $y += 36
+  $btnLogoL.SetBounds(12, $y, 224, 32); $y += 36
+  $btnRecF.SetBounds(12, $y, 224, 32); $y += 36
+  $btnSys.SetBounds(12, $y, 224, 32)
+
+  $y = 314
+  $btnEnv.SetBounds(12, $y, 224, 32); $y += 36
+  $btnBak.SetBounds(12, $y, 224, 32); $y += 36
+  $btnRst.SetBounds(12, $y, 224, 32)
+
+  $sw = [int]($w * 0.5)
+  $lblStatus.SetBounds(0, 0, $sw, 42)
+  $lblZip.SetBounds($sw, 0, ($w - $sw - 16), 42)
 }
-
-$form.Add_Resize({ Layout-Ui })
-Layout-Ui
 
 function Set-ProgFill([int]$pct) {
   $w = $progBg.ClientSize.Width
@@ -1070,28 +1375,33 @@ function Update-InfoLabel {
   $rp = 'rec：未指定'
   if ($script:cfg.CustomRec -and (Test-Path $script:cfg.CustomRec)) { $rp = 'rec：' + (Split-Path -Leaf $script:cfg.CustomRec) }
   $lblZip.Text = ($zp + '    ' + $rp + '   ')
-  if ($script:cfg.CustomRec -and (Test-Path $script:cfg.CustomRec)) {
-    $lblZip.ForeColor = Col '#22C55E'
-  } elseif ($script:cfg.Zip -and (Test-Path $script:cfg.Zip)) {
-    $lblZip.ForeColor = Col '#22C55E'
+  if (($script:cfg.CustomRec -and (Test-Path $script:cfg.CustomRec)) -or ($script:cfg.Zip -and (Test-Path $script:cfg.Zip))) {
+    $lblZip.ForeColor = Col '#5BD98C'
   } else {
-    $lblZip.ForeColor = Col '#7C7C85'
+    $lblZip.ForeColor = Col '#6C7688'
   }
+}
+
+function Update-DevCombo {
+  $cmbDev.Items.Clear()
+  foreach ($d in $script:Devices) { $null = $cmbDev.Items.Add($d.Name + '   ' + $d.Serial) }
+  $idx = Find-DevIdx $script:cfg.Serial
+  if ($idx -lt 0 -or $idx -ge $cmbDev.Items.Count) { $idx = 0 }
+  if ($cmbDev.Items.Count -gt 0) { $cmbDev.SelectedIndex = $idx }
 }
 
 function Set-Busy([bool]$b) {
   foreach ($x in $script:NavButtons) { $x.Enabled = -not $b }
-  $btnCfg.Enabled = -not $b
-  $btnBak.Enabled = -not $b
-  $btnZip.Enabled = -not $b
-  $btnRec.Enabled = -not $b
+  $cmbDev.Enabled = -not $b
+  $btnDevAdd.Enabled = -not $b
+  $btnDevDel.Enabled = -not $b
 }
 
 function Set-Stat([string]$t, [string]$lv = 'i') {
   $lblStatus.Text = "  $t"
-  $map = @{ i = '#9A9AA2'; s = '#22C55E'; e = '#EF4444'; w = '#F59E0B'; r = '#3B82F6' }
+  $map = @{ i = '#8B95A7'; s = '#5BD98C'; e = '#FF5D62'; w = '#F7B955'; r = '#6FA8FF' }
   $col = $map[$lv]
-  if (-not $col) { $col = '#9A9AA2' }
+  if (-not $col) { $col = '#8B95A7' }
   $lblStatus.ForeColor = Col $col
 }
 
@@ -1105,15 +1415,15 @@ function Add-Line([string]$raw) {
   else { $t = $p[0]; $lv = $p[1]; $m = $p[2] }
 
   $map = @{
-    i = '#D6D6DA'; s = '#22C55E'; e = '#EF4444'; w = '#F59E0B';
-    sep = '#60A5FA'; ok = '#22C55E'
+    i = '#D5DBE5'; s = '#5BD98C'; e = '#FF5D62'; w = '#F7B955';
+    sep = '#6FA8FF'; ok = '#5BD98C'
   }
   $col = $map[$lv]
-  if (-not $col) { $col = '#D6D6DA' }
+  if (-not $col) { $col = '#D5DBE5' }
 
   if ($log.TextLength -gt $script:LogMax) {
     $log.Clear()
-    $log.SelectionColor = Col '#6B6B72'
+    $log.SelectionColor = Col '#5D6675'
     $log.AppendText("（日志过长已清空，最新记录从这里开始）`n")
   }
 
@@ -1129,7 +1439,7 @@ function Add-Line([string]$raw) {
     $log.SelectionFont = $script:FntN
     $log.AppendText("[$t] $m`n")
   }
-  $log.SelectionColor = Col '#D6D6DA'
+  $log.SelectionColor = Col '#D5DBE5'
   $log.ScrollToCaret()
 }
 
@@ -1140,14 +1450,14 @@ function Pump-Ui {
     $c++
     $script:RecHl.n = $c
     if (($c % 2) -eq 0) {
-      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#22C55E'
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#5BD98C'
       $script:RecHl.btn.FlatAppearance.BorderSize = 2
     } else {
-      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#33333A'
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#2A323F'
       $script:RecHl.btn.FlatAppearance.BorderSize = 1
     }
     if ($c -ge 24) {
-      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#22C55E'
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#5BD98C'
       $script:RecHl.btn.FlatAppearance.BorderSize = 2
       $script:RecHl.flash = $false
     }
@@ -1165,7 +1475,7 @@ function Pump-Ui {
     try { $msg = [string]$script:Sync.Msg } catch { }
     if ($msg -and ($msg -ne $script:LastMsg)) {
       $script:LastMsg = $msg
-      Set-Stat $msg 'r'
+      Set-Stat ("$pct%  " + $msg) 'r'
     }
     $q = $script:Sync.LogQueue
     $it = ''
@@ -1191,17 +1501,23 @@ function Pump-Ui {
       $script:Job = $null
       $script:Sync = $null
       Set-Busy $false
-      if ($resDone -eq 'ok') { Set-Stat '完成' 's' } else { Set-Stat '已停止' 'e' }
-Update-InfoLabel
+      if ($resDone -eq 'ok') {
+        $script:Pct = 100
+        Set-ProgFill 100
+        Set-Stat '100%  完成' 's'
+      } else {
+        Set-Stat '已停止' 'e'
+      }
+      Update-InfoLabel
       if ($script:Connected) {
-        $lblDot.ForeColor = Col '#22C55E'
+        $lblDot.ForeColor = Col '#5BD98C'
         $lblConn.Text = '已连接'
-        $lblConn.ForeColor = Col '#22C55E'
+        $lblConn.ForeColor = Col '#5BD98C'
       }
       if ($resDone -eq 'ok') {
-        $progFill.BackColor = Col '#22C55E'
+        $progFill.BackColor = Col '#2BD97C'
       } else {
-        $progFill.BackColor = Col '#EF4444'
+        $progFill.BackColor = Col '#FF5D62'
       }
       $script:LastMsg = ''
       if ($resDone -eq 'ok') {
@@ -1209,20 +1525,21 @@ Update-InfoLabel
           env      = "环境检测完成。`n`n盒子上有哪些命令可用，见日志开头那几行。"
           backup   = "备份完成。`n`n四个分区的镜像在 backup 目录里，回滚就靠它们。"
           bootlogo = "boot 和 logo 已写入，并通过回读校验。`n`n盒子重启后就是新引导。"
-          recovery = "recovery 已写入，并通过回读校验。`n`n注意：盒子重启默认还是进系统，不会自动进 recovery（这台的 uboot 不认 adb reboot recovery）。`n`n下一步：想换第三方系统，点【只刷 boot + logo】或【一键完整刷机】。"
+          recovery = "recovery 已写入，并通过回读校验。`n`n注意：盒子重启默认还是进系统，不会自动进 recovery。`n`n下一步：想换第三方系统，点【只刷 boot + logo】或【一键完整刷机】。"
           system   = "system 已部署完成，权限也修好了。`n`n重启盒子后就是新系统。"
           restore  = "回滚完成。`n`nboot / logo / recovery 已恢复成备份里的原厂镜像。"
           full     = "全部完成，盒子正在重启。`n`n重启后就是第三方系统。"
+          boot     = "重启指令已发送。`n`n盒子会断开几秒，重新连上后先点【环境检测】。"
         }
         $txt = $doneText[$actDone]
         if (-not $txt) { $txt = '本次任务已完成。' }
-        if ($actDone -ne 'full') {
+        if (($actDone -ne 'full') -and ($actDone -ne 'boot')) {
           $r2 = [System.Windows.Forms.MessageBox]::Show(
             ($txt + "`n`n现在重启盒子吗？"),
             '完成', 'YesNo', 'Information')
           if ("$r2" -eq 'Yes') {
-            if ($cfg.Adb) {
-              try { $null = & $cfg.Adb -s $cfg.Serial reboot 2>&1 } catch { }
+            if ($script:cfg.Adb) {
+              try { $null = & $script:cfg.Adb -s $script:cfg.Serial reboot 2>&1 } catch { }
               Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已发送重启命令"
             }
           }
@@ -1242,14 +1559,14 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
   if ($script:Job) { return }
   $script:RecHl.flash = $false
   if ($script:RecHl.btn) {
-    $script:RecHl.btn.FlatAppearance.BorderColor = Col '#33333A'
+    $script:RecHl.btn.FlatAppearance.BorderColor = Col '#2A323F'
     $script:RecHl.btn.FlatAppearance.BorderSize = 1
   }
 
-  if (-not $cfg.Adb) {
-    [System.Windows.Forms.MessageBox]::Show(
+  if (-not $script:cfg.Adb) {
+    $null = [System.Windows.Forms.MessageBox]::Show(
       "找不到 adb.exe。`n`n把 adb.exe 放到本目录，或点左边【配置文件】填入完整路径。",
-      '缺少 adb', 'OK', 'Warning') | Out-Null
+      '缺少 adb', 'OK', 'Warning')
     return
   }
 
@@ -1259,6 +1576,7 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
     recovery = "将要写入 recovery 分区（16MB）。`n`n写坏只会影响恢复模式，系统仍能正常开机；菜单【回滚】可以还原。继续吗？"
     system   = "将要用包里的 system 覆盖当前 /system，不重启。`n`n覆盖期间不要断电、不要拔 U 盘。继续吗？"
     restore  = "将要拿备份把 boot / logo / recovery 覆盖回去。`n`n继续吗？"
+    backup   = "将要把 boot / logo / misc / recovery 四个分区备份到盒子和电脑。`n`n继续吗？"
   }
 
   if ($ask.ContainsKey($act) -and -not $Prepared) {
@@ -1269,14 +1587,14 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
   Set-Busy $true
   $script:Pct = 0
   $script:LastMsg = ''
-  $progFill.BackColor = Col '#3B82F6'
+  $progFill.BackColor = Col '#4C8DFF'
   Set-ProgFill 0
   $names = @{
     env = '环境检测'; full = '一键完整刷机'; bootlogo = '刷写 boot + logo';
     recovery = '刷写 recovery'; system = '部署 system'; backup = '备份全部分区';
-    restore = '回滚'
+    restore = '回滚'; boot = '高级启动'
   }
-  Set-Stat "正在执行：$($names[$act])" 'r'
+  Set-Stat ("0%  正在执行：" + $names[$act]) 'r'
 
   $sync = [hashtable]::Synchronized(@{
     LogQueue = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
@@ -1287,9 +1605,10 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
   $script:Sync = $sync
 
   $cfgCopy = @{
-    Root = $cfg.Root; Payload = $cfg.Payload; Backup = $cfg.Backup
-    Adb = $cfg.Adb; Serial = $cfg.Serial
-    CustomRec = $cfg.CustomRec; Zip = $cfg.Zip
+    Root = $script:cfg.Root; Payload = $script:cfg.Payload; Backup = $script:cfg.Backup
+    Adb = $script:cfg.Adb; Serial = $script:cfg.Serial
+    CustomRec = $script:cfg.CustomRec; Zip = $script:cfg.Zip
+    BootMode = $script:cfg.BootMode
   }
 
   try {
@@ -1312,18 +1631,211 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
   }
 }
 
-# ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.8"
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|首次刷机把 update.zip 放本目录，或插上 U 盘让它自己找。"
+# ---------- 侧栏按钮行为 ----------
+$btnZip.Add_Click({
+  if ($script:Job) { return }
+  $dlg = New-Object System.Windows.Forms.OpenFileDialog
+  $dlg.Title = '选择刷机包 update.zip'
+  $dlg.Filter = '刷机包 (*.zip)|*.zip|所有文件 (*.*)|*.*'
+  try { $dlg.InitialDirectory = $script:Root } catch { }
+  if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+  $f = $dlg.FileName
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|读取刷机包"
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|文件：$f"
+  $info = Get-PackInfo $f
+  if (-not $info.Ok) {
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|包打不开：$($info.Err)"
+    Set-Stat '刷机包读不了' 'e'
+    return
+  }
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|包大小：$((Get-Item $f).Length) 字节"
+  if ($info.Boot) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|boot.img $($info.BootB) 字节" } else { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|没有 boot.img" }
+  if ($info.Logo) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|logo.img $($info.LogoB) 字节" } else { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|没有 logo.img" }
+  if ($info.Rec)  { Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|recovery.img $($info.RecB) 字节" } else { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|没有 recovery.img" }
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|system $($info.SysN) 个文件，$($info.SysB) 字节"
 
+  $script:cfg.Zip = $f
+  Save-Cfg
+  Update-InfoLabel
+
+  $choice = Show-PackDialog $f
+  if ($choice -eq 'full') {
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|开始一键完整刷机"
+    Start-CmTask -act 'full' -Prepared
+  } elseif ($choice -eq 'bootlogo') {
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|开始只刷 boot + logo"
+    Start-CmTask -act 'bootlogo' -Prepared
+  } else {
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|包已保存，随时可以开刷"
+    Set-Stat '刷机包已保存' 's'
+  }
+})
+
+$btnRec.Add_Click({
+  if ($script:Job) { return }
+  $dlg = New-Object System.Windows.Forms.OpenFileDialog
+  $dlg.Title = '选择 recovery.img'
+  $dlg.Filter = '镜像文件 (*.img)|*.img|所有文件 (*.*)|*.*'
+  try { $dlg.InitialDirectory = $script:Payload } catch { }
+  if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+  $f = $dlg.FileName
+  $fi = Get-Item $f
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|校验 rec 镜像"
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|文件：$f"
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|大小：$($fi.Length) 字节"
+  $bad = $false
+  if ($fi.Length -gt 16777216) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|超过 16MB，recovery 分区装不下"; $bad = $true }
+  if ($fi.Length -lt 4194304)  { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|小于 4MB，不像 recovery 镜像"; $bad = $true }
+  if (-not $bad) {
+    $fs = [System.IO.File]::OpenRead($f)
+    $buf = New-Object byte[] 64
+    $null = $fs.Read($buf, 0, 64)
+    $fs.Close()
+    $a8 = [System.Text.Encoding]::ASCII.GetString($buf, 0, 8)
+    $u32 = [BitConverter]::ToUInt32($buf, 0)
+    if ($a8.StartsWith('ANDROID!')) {
+      Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：Android boot 镜像（ANDROID!）"
+    } elseif ($u32 -eq 0x27051956) {
+      Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|格式：uImage（0x27051956）"
+    } else {
+      Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|文件头既不是 ANDROID! 也不是 uImage，多半不是 rec 镜像"
+      $bad = $true
+    }
+    if (-not $bad) {
+      $k = ''
+      try {
+        $bytes = [System.IO.File]::ReadAllBytes($f)
+        $txt = [System.Text.Encoding]::ASCII.GetString($bytes)
+        $m = [regex]::Match($txt, 'Linux-[0-9A-Za-z_.]+')
+        if ($m.Success) { $k = $m.Value }
+      } catch { }
+      if ($k) { Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|内核：$k" }
+      else    { Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|读不出内核串" }
+      $rk = ''
+      $rb = Join-Path $script:BackupDir 'bak_recovery.img'
+      if (Test-Path $rb) {
+        try {
+          $bb = [System.IO.File]::ReadAllBytes($rb)
+          $tt = [System.Text.Encoding]::ASCII.GetString($bb)
+          $mm = [regex]::Match($tt, 'Linux-[0-9A-Za-z_.]+')
+          if ($mm.Success) { $rk = $mm.Value }
+        } catch { }
+      }
+      if ($rk) {
+        Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|原机 rec 内核：$rk"
+        if ($k -and ($k -ne $rk)) {
+          Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|内核和原机不一致，刷进去可能起不来，确认机型再动手"
+        } elseif ($k) {
+          Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|内核一致，可以刷"
+        }
+      }
+      $md5 = (Get-FileHash -Algorithm MD5 -Path $f).Hash.ToLower()
+      Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|MD5：$md5"
+    }
+  }
+  if ($bad) {
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|这个文件不建议刷，未记录"
+    Set-Stat 'rec 镜像不合格' 'e'
+    return
+  }
+  $script:cfg.CustomRec = $f
+  Save-Cfg
+  Update-InfoLabel
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已指定 rec 镜像：$f"
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|校验通过，可以直接刷"
+  $go = [System.Windows.Forms.MessageBox]::Show(
+    ("镜像已读取完毕：`n`n" +
+     "文件：$([System.IO.Path]::GetFileName($f))`n" +
+     "大小：$((Get-Item $f).Length) 字节`n`n" +
+     "现在立刻写入 recovery 分区吗？`n`n" +
+     "选【是】→ 马上开始刷`n" +
+     "选【否】→ 只保存下来，等会儿点左边【只刷 recovery】"),
+    'rec 镜像已就绪', 'YesNo', 'Question')
+  if ("$go" -eq 'Yes') {
+    Start-CmTask -act 'recovery' -Prepared
+  } else {
+    $script:RecHl.flash = $true
+    Set-Stat '已保存，点左侧【只刷 recovery】' 'w'
+  }
+})
+
+$btnCfg.Add_Click({
+  if ($script:Job) { return }
+  Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $script:CfgPath + '"')
+})
+
+$btnBakD.Add_Click({
+  Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:BackupDir + '"')
+})
+
+$cmbDev.Add_SelectedIndexChanged({
+  $i = $cmbDev.SelectedIndex
+  if ($i -lt 0 -or $i -ge $script:Devices.Count) { return }
+  $d = $script:Devices[$i]
+  if ($d.Serial -eq $script:cfg.Serial) { return }
+  if ($script:Job) { return }
+  $script:cfg.Serial = $d.Serial
+  Save-Cfg
+  $script:Connected = $false
+  $lblDot.ForeColor = Col '#6B7280'
+  $lblConn.Text = '未连接'
+  $lblConn.ForeColor = Col '#8B95A7'
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|切换设备：$($d.Name)  $($d.Serial)"
+  Set-Stat ('已切到 ' + $d.Name) 'i'
+})
+
+$btnDevAdd.Add_Click({
+  if ($script:Job) { return }
+  $r = Show-DevDialog '添加设备' '新盒子' '192.168.3.'
+  if ($r) {
+    $script:Devices += $r
+    Save-Devices
+    Update-DevCombo
+    $cmbDev.SelectedIndex = $script:Devices.Count - 1
+    $script:cfg.Serial = $r.Serial
+    Save-Cfg
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已添加设备：$($r.Name)  $($r.Serial)"
+    Set-Stat '设备已添加' 's'
+  }
+})
+
+$btnDevDel.Add_Click({
+  if ($script:Job) { return }
+  if ($script:Devices.Count -le 1) {
+    $null = [System.Windows.Forms.MessageBox]::Show('至少要留一个设备。', '删不掉', 'OK', 'Information')
+    return
+  }
+  $i = $cmbDev.SelectedIndex
+  if ($i -lt 0) { return }
+  $d = $script:Devices[$i]
+  $r = [System.Windows.Forms.MessageBox]::Show(("确定删除设备 `"$($d.Name)`" 吗？`n`n只删列表，不动任何文件。"), '删除设备', 'YesNo', 'Question')
+  if ("$r" -ne 'Yes') { return }
+  $script:Devices = @($script:Devices | Where-Object { $_.Serial -ne $d.Serial })
+  Save-Devices
+  Update-DevCombo
+  $script:cfg.Serial = $script:Devices[0].Serial
+  Save-Cfg
+  Add-Line "$(Get-Date -Format 'HH:mm:ss')|w|已删除设备：$($d.Name)"
+})
+
+# ---------- 初始化 ----------
+$script:cfg.BootMode = 'system'
+Load-Devices
+Update-DevCombo
+Layout-Ui
+$form.Add_Resize({ Layout-Ui })
+
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.0"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($script:cfg.Adb){$script:cfg.Adb}else{'(未找到)'})"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|当前设备：$($script:cfg.Serial)"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|【高级启动】只发重启指令，不写分区。"
 Set-Stat '就绪' 'i'
+Update-InfoLabel
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 150
 $timer.Add_Tick({ Pump-Ui })
 $timer.Start()
 
-[void][System.Windows.Forms.Application]::Run($form)
+$null = $form.ShowDialog()
