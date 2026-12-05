@@ -1,4 +1,4 @@
-# CM201-2 刷机工具 v4.0  （重做版：不依赖 rec 卡刷，系统/恢复双模式直写分区）
+﻿# CM201-2 刷机工具 v4.0  （重做版：不依赖 rec 卡刷，系统/恢复双模式直写分区）
 # PowerShell 5.1 + .NET 自带，无外部依赖。UTF-8 with BOM。
 
 Add-Type -AssemblyName System.Windows.Forms
