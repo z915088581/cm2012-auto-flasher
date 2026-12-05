@@ -74,7 +74,7 @@ function OutL {
   param([string]$t, [string]$lv = 'i')
   $Sync.LogQueue.Enqueue("$(Get-Date -Format 'HH:mm:ss')|$lv|$t")
   $script:LastLine = $t
-  if ($lv -eq 'e') { $Sync.LastErr = $t }
+  if ($lv -eq 'e' -and $t -notlike '停止原因：*') { $Sync.LastErr = $t }
 }
 
 function Banner {
@@ -116,7 +116,7 @@ function LinkCheck {
   Start-Sleep -Milliseconds 350
   $d = (& $Cfg.Adb devices 2>&1 | Out-String)
   if ($d -notmatch ([regex]::Escape($Cfg.Serial) + '\s+device')) {
-    OutL "连不上 $($Cfg.Serial)"
+    OutL "连不上 $($Cfg.Serial)" 'e'
     OutL '先在 CMD 执行 taskkill /f /im adb.exe 再重试' 'w'
     return $false
   }
@@ -124,7 +124,7 @@ function LinkCheck {
   $Sync.Ok = $true
   $id = AdbS 'id'
   if ($id -notmatch 'uid=0') {
-    OutL "shell 不是 root：$id" ''
+    OutL "shell 不是 root：$id" 'e'
     return $false
   }
   OutL 'root 权限正常' 's'
@@ -226,8 +226,8 @@ function Bar([int]$pct, [int]$n) {
 function HasCmd([string]$c) {
   foreach ($base in @('/system/bin/', '/system/xbin/')) {
     $o = AdbS ('ls -l ' + $base + $c)
-    if ($o -match ('/' + [regex]::Escape($c) + '\s*($|\r|\n)')) { return $true }
-    if ($o -match ('/' + [regex]::Escape($c) + '$')) { return $true }
+    if ($o -match 'No such file|not found|Permission denied') { continue }
+    if ($o -match ('/' + [regex]::Escape($c))) { return $true }
   }
   return $false
 }
@@ -337,7 +337,7 @@ function EnsureBoot {
   if (Test-Path $bp) { OutL '本地已有 boot.img，跳过解包'; return $true }
   $z = ZipFind
   if (-not $z) {
-    OutL '找不到 update.zip，也没有现成的 payload\boot.img' ''
+    OutL '找不到 update.zip，也没有现成的 payload\boot.img' 'e'
     OutL '已经找过这些位置：' 'w'
     OutL "  1) $($Cfg.Root)\update.zip"
     OutL "  2) $($Cfg.Root)\upgrade\update.zip"
@@ -381,7 +381,7 @@ function DoBootLogo {
     $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_boot.img $Cfg.Backup 2>&1
   }
   if (-not (Test-Path $bak)) {
-    OutL '拿不到原机 boot 备份，拒绝写入' ''
+    OutL '拿不到原机 boot 备份，拒绝写入' 'e'
     return $false
   }
   OutL "原机 boot 备份：$((Get-Item $bak).Length) 字节" 's'
@@ -533,7 +533,7 @@ function DoRecovery {
     Prog 12 '备份原机 recovery'
     OutL '备份原机 recovery ...'
     $o = AdbS "dd if=$rec of=/data/bak_recovery.img"
-    if ($o -notmatch 'records out') { OutL '备份失败，停止' ''; return $false }
+    if ($o -notmatch 'records out') { OutL '备份恢复分区失败，停止' 'e'; return $false }
     $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_recovery.img $Cfg.Backup 2>&1
     OutL '备份完成' 's'
   }
@@ -856,11 +856,17 @@ try {
     OutL '—— 本次任务结束：全部步骤成功 ——' 's'
     $Sync.Result = 'ok'
   } else {
-    OutL '—— 本次任务结束：中途停止，分区未继续写入 ——' 'w'
     $why = ''
     try { $why = [string]$Sync.LastErr } catch { }
-    if (-not $why) { try { $why = [string]$script:LastLine } catch { } }
+    if (-not $why) {
+      try {
+        $ll = [string]$script:LastLine
+        if ($ll -notlike '*本次任务结束*') { $why = $ll }
+      } catch { }
+    }
+    OutL '—— 本次任务结束：中途停止，分区未继续写入 ——' 'w'
     if ($why) { OutL ('停止原因：' + $why) 'e' }
+    $Sync.StopWhy = $why
     $Sync.Result = 'fail'
   }
   $Sync.Done = $true
@@ -919,7 +925,7 @@ function Export-Diag {
   $head = @(
     'CM201-2 刷机工具  诊断报告',
     '================================',
-    '工具版本  v3.1',
+    '工具版本  v3.2',
     '生成时间  ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
     ''
   )
@@ -1251,7 +1257,7 @@ function Show-PackDialog([string]$path) {
 
 # ---------- 主窗口 ----------
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v3.1'
+$form.Text = 'CM201-2 刷机工具  v3.2'
 $form.ClientSize = New-Object System.Drawing.Size(1180, 820)
 $form.MinimumSize = New-Object System.Drawing.Size(1040, 790)
 $form.StartPosition = 'CenterScreen'
@@ -1650,7 +1656,8 @@ function Pump-Ui {
       $resDone = ''
       try { $resDone = [string]$script:Sync.Result } catch { }
       $errDone = ''
-      try { $errDone = [string]$script:Sync.LastErr } catch { }
+      try { $errDone = [string]$script:Sync.StopWhy } catch { }
+      if (-not $errDone) { try { $errDone = [string]$script:Sync.LastErr } catch { } }
       try {
         $dt = [string]$script:Sync.DiagText
         if ($dt) { $script:DiagText = $dt }
@@ -1761,6 +1768,7 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
     Ok       = $false
     Result   = ''
     LastErr  = ''
+    StopWhy  = ''
     DiagText = ''
     HasDd    = $null
     HasSync  = $null
@@ -1988,7 +1996,7 @@ Update-DevCombo
 Layout-Ui
 $form.Add_Resize({ Layout-Ui })
 
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.1"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v3.2"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($script:cfg.Adb){$script:cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|当前设备：$($script:cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
