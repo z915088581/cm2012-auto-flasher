@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.6
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.7
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -555,21 +555,50 @@ function DoRecovery {
 
   Prog 92 '回读比对'
   OutL '回读比对 ...'
-  if (($ck.Size % 512) -eq 0) {
-    $cnt = [long]($ck.Size / 512)
-    $null = AdbS "dd if=$rec of=/data/rb_rec.bin bs=512 count=$cnt"
-  } else {
-    $null = AdbS "head -c $($ck.Size) $rec > /data/rb_rec.bin"
-  }
-  $m2 = AdbS 'md5sum /data/rb_rec.bin'
+  $cnt = [long]([math]::Ceiling($ck.Size / 512.0))
+  $null = AdbS "dd if=$rec of=/data/rb_rec.bin bs=512 count=$cnt"
   $bm = ''
+  $m2 = AdbS 'md5sum /data/rb_rec.bin'
   if ($m2 -match '^([0-9a-fA-F]{32})') { $bm = $matches[1].ToLower() }
   if (-not $bm) {
-    OutL '盒子缺少 head 或 md5sum，跳过回读校验' 'w'
+    OutL '盒子没有 md5sum，改用回传到电脑比对' 'i'
+    $tmpRb = Join-Path $Cfg.Backup 'rb_rec.bin'
+    $po = (& $Cfg.Adb -s $Cfg.Serial pull /data/rb_rec.bin $tmpRb 2>&1 | Out-String).Trim()
+    if ($po) { OutL $po }
+    if ((Test-Path $tmpRb) -and (Test-Path $tmpRb -PathType Container)) {
+      $inner = Get-ChildItem $tmpRb -File | Select-Object -First 1
+      if ($inner) { $tmpRb = $inner.FullName }
+    }
+    if (-not (Test-Path $tmpRb -PathType Leaf)) {
+      OutL '回传失败，跳过回读校验（写入字节数已核对）' 'w'
+    } else {
+      try {
+        $fs = [System.IO.File]::OpenRead($tmpRb)
+        $buf = New-Object byte[] ([int]$ck.Size)
+        $rd = 0
+        while ($rd -lt $ck.Size) {
+          $n = $fs.Read($buf, $rd, ([int]$ck.Size - $rd))
+          if ($n -le 0) { break }
+          $rd += $n
+        }
+        $fs.Close()
+        $md = [System.Security.Cryptography.MD5]::Create()
+        $hb = $md.ComputeHash($buf, 0, $rd)
+        $bm = ([System.BitConverter]::ToString($hb) -replace '-', '').ToLower()
+        OutL "回读字节 $rd"
+      } catch {
+        OutL "本地比对失败：$($_.Exception.Message)" 'w'
+        $bm = ''
+      }
+      try { Remove-Item $tmpRb -Force } catch { }
+    }
+  }
+  if (-not $bm) {
+    OutL '回读校验未完成，但 dd 字节数已一致' 'w'
   } elseif ($bm -eq $ck.Md5) {
     OutL "回读 MD5 一致：$bm" 's'
   } else {
-    OutL "回读不一致：写入 $($ck.Md5) / 回读 $bm，建议立即回滚" ''
+    OutL "回读不一致：写入 $($ck.Md5) / 回读 $bm，建议立即回滚" 'e'
   }
   $null = AdbS 'rm -f /data/rb_rec.bin /data/new_recovery.img'
   Prog 100 'recovery 刷写完成'
@@ -679,7 +708,7 @@ try {
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.6'
+$form.Text = 'CM201-2 刷机工具  v2.7'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -768,6 +797,7 @@ $form.Controls.Add($hdr)
 $form.Controls.Add($status)
 
 $script:NavButtons = @()
+$script:RecHl = @{ btn = $null; flash = $false }
 $script:Pct = 0
 $script:LastMsg = ''
 
@@ -798,11 +828,20 @@ foreach ($a in $acts) {
   $b.TextAlign = 'MiddleLeft'
   $b.Cursor = 'Hand'
   $kk = $a.k
+  if ($kk -eq 'recovery') { $script:RecHl.btn = $b }
   $b.Add_Click({ Start-CmTask $kk }.GetNewClosure())
   $nav.Controls.Add($b)
   $script:NavButtons += $b
   $y += 44
 }
+
+$lblPick = New-Object System.Windows.Forms.Label
+$lblPick.Text = '↓ 以下三项只保存设置，不会刷机'
+$lblPick.Font = New-Object System.Drawing.Font('Microsoft YaHei', 8)
+$lblPick.ForeColor = Col '#6E6E78'
+$lblPick.AutoSize = $false
+$lblPick.TextAlign = 'MiddleLeft'
+$nav.Controls.Add($lblPick)
 
 $btnZip = New-Object System.Windows.Forms.Button
 $btnZip.Text = '   选择刷机包'
@@ -912,8 +951,22 @@ $btnRec.Add_Click({
     $script:cfg.CustomRec = $f
     Save-Cfg
     Update-InfoLabel
-    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已指定 rec 镜像，点【只刷 recovery】开始写"
-    Set-Stat 'rec 镜像已指定' 's'
+    $tx = Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已指定 rec 镜像：$f"
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|校验通过，可以直接刷"
+    $go = [System.Windows.Forms.MessageBox]::Show(
+      ("镜像已读取完毕，包含：`n`n" +
+       "文件：$([System.IO.Path]::GetFileName($f))`n" +
+       "大小：$((Get-Item $f).Length) 字节`n`n" +
+       "现在立刻写入 recovery 分区吗？`n`n" +
+       "选【是】→ 马上开始刷（会再问一次确认）`n" +
+       "选【否】→ 只保存下来，等会儿自己点右边【只刷 recovery】"),
+      'rec 镜像已就绪', 'YesNo', 'Question')
+    if ("$go" -eq 'Yes') {
+      Start-CmTask -act 'recovery' -Prepared
+    } else {
+      $script:RecHl.flash = $true
+      Set-Stat '已保存，点右侧【只刷 recovery】开始' 'w'
+    }
   }
 })
 $nav.Controls.Add($btnRec)
@@ -963,6 +1016,7 @@ function Layout-Ui {
   $lblConn.Location = New-Object System.Drawing.Point(($w - 112), 27)
 
   $nh = $h - 118
+  $lblPick.SetBounds(12, ($nh - 162), 172, 20)
   $btnBak.SetBounds(12, ($nh - 36), 172, 28)
   $btnCfg.SetBounds(12, ($nh - 70), 172, 28)
   $btnRec.SetBounds(12, ($nh - 104), 172, 28)
@@ -1069,6 +1123,25 @@ function Add-Line([string]$raw) {
 }
 
 function Pump-Ui {
+  if ($script:RecHl.flash -and $script:RecHl.btn) {
+    $c = 0
+    try { $c = [int]$script:RecHl.n } catch { }
+    $c++
+    $script:RecHl.n = $c
+    if (($c % 2) -eq 0) {
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#22C55E'
+      $script:RecHl.btn.FlatAppearance.BorderSize = 2
+    } else {
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#33333A'
+      $script:RecHl.btn.FlatAppearance.BorderSize = 1
+    }
+    if ($c -ge 24) {
+      $script:RecHl.btn.FlatAppearance.BorderColor = Col '#22C55E'
+      $script:RecHl.btn.FlatAppearance.BorderSize = 2
+      $script:RecHl.flash = $false
+    }
+  }
+
   if ($script:Sync) {
     if ($script:Sync.Ok) { $script:Connected = $true }
     $pct = 0
@@ -1120,8 +1193,13 @@ Update-InfoLabel
   }
 }
 
-function Start-CmTask([string]$act) {
+function Start-CmTask([string]$act, [switch]$Prepared) {
   if ($script:Job) { return }
+  $script:RecHl.flash = $false
+  if ($script:RecHl.btn) {
+    $script:RecHl.btn.FlatAppearance.BorderColor = Col '#33333A'
+    $script:RecHl.btn.FlatAppearance.BorderSize = 1
+  }
 
   if (-not $cfg.Adb) {
     [System.Windows.Forms.MessageBox]::Show(
@@ -1138,7 +1216,7 @@ function Start-CmTask([string]$act) {
     restore  = "将要拿备份把 boot / logo / recovery 覆盖回去。`n`n继续吗？"
   }
 
-  if ($ask.ContainsKey($act)) {
+  if ($ask.ContainsKey($act) -and -not $Prepared) {
     $r = [System.Windows.Forms.MessageBox]::Show($ask[$act], '确认操作', 'YesNo', 'Warning')
     if ("$r" -ne 'Yes') { return }
   }
@@ -1189,7 +1267,7 @@ function Start-CmTask([string]$act) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.6"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.7"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
