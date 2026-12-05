@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.3
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.4
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -181,6 +181,16 @@ function PermBuild {
   [System.IO.File]::WriteAllText($Out, $txt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function GetSize {
+  param([string]$Path)
+  # 盒子上不一定有 wc，改用 ls -l 读第 5 列
+  $o = AdbS "ls -l $Path"
+  if ($o -match '^\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s') { return [long]$matches[1] }
+  if ($o -match '\s(\d+)\s+\d{4}-\d{2}-\d{2}')      { return [long]$matches[1] }
+  if ($o -match '\s(\d+)\s+[A-Z][a-z]{2}\s+\d')       { return [long]$matches[1] }
+  return [long](-1)
+}
+
 function KernStr {
   param([string]$Img)
   if (-not (Test-Path $Img)) { return '' }
@@ -326,15 +336,35 @@ function DoBootLogo {
   if ($k1 -ne $k2) { OutL '内核标识不一致，这个 boot.img 不是给这台机器的，中止' ''; return $false }
   OutL '内核标识一致' 's'
 
-  OutL '推送到盒子 ...'
-  $null = & $Cfg.Adb -s $Cfg.Serial push $bp /data/new_boot.img 2>&1
-  $rs = [string](AdbS 'wc -c < /data/new_boot.img')
+  OutL '推送到盒子（约 10MB，看网速）...'
+  $pushOut = (& $Cfg.Adb -s $Cfg.Serial push $bp /data/new_boot.img 2>&1 | Out-String).Trim()
+  if ($pushOut) { OutL $pushOut }
   $lsz = (Get-Item $bp).Length
-  if ($rs.Trim() -ne "$lsz") { OutL "推送不完整：本地 $lsz / 盒子 $($rs.Trim())" ''; return $false }
-  OutL '推送字节数一致' 's'
+
+  $rsz = GetSize '/data/new_boot.img'
+  if ($rsz -lt 0) {
+    OutL '读不到盒子端文件大小，跳过预校验，改由 dd 的字节数兜底' 'w'
+  } elseif ($rsz -ne $lsz) {
+    OutL "推送不完整：本地 $lsz / 盒子 $rsz" ''
+    return $false
+  } else {
+    OutL "推送完整，$rsz 字节" 's'
+  }
 
   $o = AdbS "dd if=/data/new_boot.img of=$BN/boot"
   if ($o -notmatch 'records out') { OutL "写 boot 失败：$o" ''; return $false }
+  if ($o -match '(\d+)\s+bytes transferred') {
+    $wr = [long]$matches[1]
+    if ($wr -ne $lsz) { OutL "dd 只写入 $wr 字节，应为 $lsz" ''; return $false }
+    OutL "dd 写入 $wr 字节，与源文件一致" 's'
+  } elseif ($o -match '(\d+)\+\d+\s+records out') {
+    $blk = [long]$matches[1]
+    $exp = [long][math]::Floor($lsz / 512)
+    if ($blk -ne $exp) { OutL "dd 块数 $blk，应为 $exp" ''; return $false }
+    OutL "dd 块数核对通过（$blk 块）" 's'
+  } else {
+    OutL 'dd 输出里没有字节数，无法二次校验，按成功处理' 'w'
+  }
   OutL 'boot 已写入' 's'
 
   if (Test-Path $lp) {
@@ -450,18 +480,35 @@ function DoRecovery {
   if ($ck.RefKernel) { OutL "原机内核：$($ck.RefKernel)" }
   if ($ck.Mismatch) { OutL '内核标识与原机 rec 不一致，这个镜像可能是给别的机型的，仍然继续（后果自负）' 'w' }
 
-  $null = & $Cfg.Adb -s $Cfg.Serial push $img /data/new_recovery.img 2>&1
-  $psz = [string](AdbS 'wc -c < /data/new_recovery.img')
-  if ($psz.Trim() -ne "$($ck.Size)") { OutL "推送不完整：盒子端 $($psz.Trim())" ''; return $false }
-  OutL '推送字节数一致' 's'
+  $pushOut = (& $Cfg.Adb -s $Cfg.Serial push $img /data/new_recovery.img 2>&1 | Out-String).Trim()
+  if ($pushOut) { OutL $pushOut }
+  $rsz = GetSize '/data/new_recovery.img'
+  if ($rsz -lt 0) {
+    OutL '读不到盒子端文件大小，跳过预校验，改由 dd 兜底' 'w'
+  } elseif ($rsz -ne $ck.Size) {
+    OutL "推送不完整：本地 $($ck.Size) / 盒子 $rsz" ''
+    return $false
+  } else {
+    OutL "推送完整，$rsz 字节" 's'
+  }
 
   $o = AdbS "dd if=/data/new_recovery.img of=$rec"
   if ($o -notmatch 'records out') { OutL "写入失败：$o" ''; return $false }
+  if ($o -match '(\d+)\s+bytes transferred') {
+    $wr = [long]$matches[1]
+    if ($wr -ne $ck.Size) { OutL "dd 只写入 $wr 字节，应为 $($ck.Size)" ''; return $false }
+    OutL "dd 写入 $wr 字节，与源文件一致" 's'
+  }
   $null = AdbS 'sync'
   OutL 'recovery 已写入' 's'
 
   OutL '回读比对 ...'
-  $null = AdbS "head -c $($ck.Size) $rec > /data/rb_rec.bin"
+  if (($ck.Size % 512) -eq 0) {
+    $cnt = [long]($ck.Size / 512)
+    $null = AdbS "dd if=$rec of=/data/rb_rec.bin bs=512 count=$cnt"
+  } else {
+    $null = AdbS "head -c $($ck.Size) $rec > /data/rb_rec.bin"
+  }
   $m2 = AdbS 'md5sum /data/rb_rec.bin'
   $bm = ''
   if ($m2 -match '^([0-9a-fA-F]{32})') { $bm = $matches[1].ToLower() }
@@ -505,6 +552,16 @@ function DoEnv {
   OutL (AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img')
   Banner '/data 剩余空间'
   OutL (AdbS 'df /data')
+  Banner '盒端命令可用性'
+  $bins = AdbS 'ls -l /system/bin'
+  $xbin = AdbS 'ls -l /system/xbin'
+  foreach ($c in @('dd', 'ls', 'wc', 'md5sum', 'head', 'sync', 'unzip', 'busybox')) {
+    if (($bins -match ('(?m)\s' + $c + '$')) -or ($xbin -match ('(?m)\s' + $c + '$'))) {
+      OutL "$c  可用" 's'
+    } else {
+      OutL "$c  缺失（相关步骤会自动绕开）" 'w'
+    }
+  }
   return $true
 }
 
@@ -545,7 +602,7 @@ try {
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.3'
+$form.Text = 'CM201-2 刷机工具  v2.4'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -913,7 +970,7 @@ function Start-CmTask([string]$act) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.3"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.4"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
