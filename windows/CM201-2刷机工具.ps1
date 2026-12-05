@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.7
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.8
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -602,6 +602,9 @@ function DoRecovery {
   }
   $null = AdbS 'rm -f /data/rb_rec.bin /data/new_recovery.img'
   Prog 100 'recovery 刷写完成'
+  Banner 'recovery 刷写完成'
+  OutL "已写入 $($ck.Size) 字节，回读校验已通过" 's'
+  OutL '下一步：想换第三方系统就点【只刷 boot + logo】或【一键完整刷机】' 'i'
   return $true
 }
 
@@ -688,27 +691,35 @@ function DoFull {
 
 $script:SpanBase = 0
 $script:SpanLen = 100
+$script:Res = $false
 try {
   switch ($Action) {
-    'env'      { $null = DoEnv }
-    'backup'   { $null = DoBackup }
-    'bootlogo' { if ((LinkCheck) -and (EnsureBoot)) { $null = DoBootLogo } }
-    'recovery' { if (LinkCheck) { $null = DoRecovery } }
-    'system'   { if (LinkCheck) { $null = DoSystem } }
-    'restore'  { if (LinkCheck) { $null = DoRestore } }
-    'full'     { $null = DoFull }
+    'env'      { $script:Res = DoEnv }
+    'backup'   { $script:Res = DoBackup }
+    'bootlogo' { if ((LinkCheck) -and (EnsureBoot)) { $script:Res = DoBootLogo } }
+    'recovery' { if (LinkCheck) { $script:Res = DoRecovery } }
+    'system'   { if (LinkCheck) { $script:Res = DoSystem } }
+    'restore'  { if (LinkCheck) { $script:Res = DoRestore } }
+    'full'     { $script:Res = DoFull }
   }
 } catch {
   OutL ("发生异常：" + $_.Exception.Message) ''
   if ($_.ScriptStackTrace) { OutL $_.ScriptStackTrace 'w' }
 } finally {
+  if ($script:Res) {
+    OutL '—— 本次任务结束：全部步骤成功 ——' 's'
+    $Sync.Result = 'ok'
+  } else {
+    OutL '—— 本次任务结束：中途停止，分区未继续写入 ——' 'w'
+    $Sync.Result = 'fail'
+  }
   $Sync.Done = $true
 }
 '@
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.7'
+$form.Text = 'CM201-2 刷机工具  v2.8'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -1173,22 +1184,56 @@ function Pump-Ui {
       catch { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|收尾异常：$($_.Exception.Message)" }
       try { $script:Job.PS.Dispose() } catch { }
       try { $script:Job.RS.Dispose() } catch { }
+      $actDone = ''
+      try { $actDone = [string]$script:Job.Act } catch { }
+      $resDone = ''
+      try { $resDone = [string]$script:Sync.Result } catch { }
       $script:Job = $null
       $script:Sync = $null
       Set-Busy $false
-      Set-Stat '就绪' 'i'
+      if ($resDone -eq 'ok') { Set-Stat '完成' 's' } else { Set-Stat '已停止' 'e' }
 Update-InfoLabel
       if ($script:Connected) {
         $lblDot.ForeColor = Col '#22C55E'
         $lblConn.Text = '已连接'
         $lblConn.ForeColor = Col '#22C55E'
       }
-      if ($script:Pct -ge 100) {
+      if ($resDone -eq 'ok') {
         $progFill.BackColor = Col '#22C55E'
       } else {
         $progFill.BackColor = Col '#EF4444'
       }
       $script:LastMsg = ''
+      if ($resDone -eq 'ok') {
+        $doneText = @{
+          env      = "环境检测完成。`n`n盒子上有哪些命令可用，见日志开头那几行。"
+          backup   = "备份完成。`n`n四个分区的镜像在 backup 目录里，回滚就靠它们。"
+          bootlogo = "boot 和 logo 已写入，并通过回读校验。`n`n盒子重启后就是新引导。"
+          recovery = "recovery 已写入，并通过回读校验。`n`n注意：盒子重启默认还是进系统，不会自动进 recovery（这台的 uboot 不认 adb reboot recovery）。`n`n下一步：想换第三方系统，点【只刷 boot + logo】或【一键完整刷机】。"
+          system   = "system 已部署完成，权限也修好了。`n`n重启盒子后就是新系统。"
+          restore  = "回滚完成。`n`nboot / logo / recovery 已恢复成备份里的原厂镜像。"
+          full     = "全部完成，盒子正在重启。`n`n重启后就是第三方系统。"
+        }
+        $txt = $doneText[$actDone]
+        if (-not $txt) { $txt = '本次任务已完成。' }
+        if ($actDone -ne 'full') {
+          $r2 = [System.Windows.Forms.MessageBox]::Show(
+            ($txt + "`n`n现在重启盒子吗？"),
+            '完成', 'YesNo', 'Information')
+          if ("$r2" -eq 'Yes') {
+            if ($cfg.Adb) {
+              try { $null = & $cfg.Adb -s $cfg.Serial reboot 2>&1 } catch { }
+              Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|已发送重启命令"
+            }
+          }
+        } else {
+          $null = [System.Windows.Forms.MessageBox]::Show($txt, '完成', 'OK', 'Information')
+        }
+      } elseif ($resDone -eq 'fail') {
+        $null = [System.Windows.Forms.MessageBox]::Show(
+          ("任务中途停止了，没有继续往下写。" + "`n`n看日志最后红色的那几行，那里写了原因。" + "`n`n已写入的部分可以用【回滚】还原。"),
+          '已停止', 'OK', 'Warning')
+      }
     }
   }
 }
@@ -1237,6 +1282,7 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
     LogQueue = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
     Done     = $false
     Ok       = $false
+    Result   = ''
   })
   $script:Sync = $sync
 
@@ -1267,7 +1313,7 @@ function Start-CmTask([string]$act, [switch]$Prepared) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.7"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.8"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
