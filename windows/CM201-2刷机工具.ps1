@@ -1,4 +1,4 @@
-﻿# CM201-2 刷机工具 - 按钮式界面 v2.2
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.3
 # 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -31,7 +31,7 @@ $cfg = @{
 }
 
 if (-not (Test-Path $script:CfgPath)) {
-  $seed = "IP=192.168.3.185:5555`r`nADB=`r`nCUSTOM_REC=`r`n"
+  $seed = "IP=192.168.3.185:5555`r`nADB=`r`nCUSTOM_REC=`r`nZIP=`r`n"
   [System.IO.File]::WriteAllText($script:CfgPath, $seed, [System.Text.Encoding]::Default)
 }
 
@@ -43,6 +43,7 @@ if (Test-Path $script:CfgPath) {
       if ($k -ieq 'IP' -and $v) { $cfg.Serial = $v }
       if ($k -ieq 'ADB' -and $v) { $cfg.Adb = $v }
       if ($k -ieq 'CUSTOM_REC' -and $v) { $cfg.CustomRec = $v }
+      if ($k -ieq 'ZIP' -and $v) { $cfg.Zip = $v }
     }
   }
 }
@@ -117,10 +118,16 @@ function LinkCheck {
 
 function ZipFind {
   if ($Cfg.Zip -and (Test-Path $Cfg.Zip)) { return $Cfg.Zip }
-  $p = Join-Path $Cfg.Root 'update.zip'
-  if (Test-Path $p) { return $p }
-  foreach ($d in @('D','E','F','G','H','I')) {
-    foreach ($s in @("${d}:\update.zip", "${d}:\upgrade\update.zip")) {
+  foreach ($p in @(
+      (Join-Path $Cfg.Root 'update.zip'),
+      (Join-Path $Cfg.Root 'upgrade\update.zip'),
+      (Join-Path $Cfg.Payload 'update.zip')
+  )) {
+    if (Test-Path $p) { return $p }
+  }
+  foreach ($d in [char[]](65..90)) {
+    $dl = [string]$d
+    foreach ($s in @("${dl}:\update.zip", "${dl}:\upgrade\update.zip")) {
       if (Test-Path $s) { return $s }
     }
   }
@@ -217,12 +224,17 @@ function DoBackup {
   Banner '备份关键分区'
   if (-not (LinkCheck)) { return $false }
   $maps = @(
-    @{ n = 'boot';     f = '/data/bak_boot.img' },
-    @{ n = 'logo';     f = '/data/bak_logo.img' },
-    @{ n = 'misc';     f = '/data/bak_misc.img' },
-    @{ n = 'recovery'; f = '/data/bak_recovery.img' }
+    @{ n = 'boot';     f = '/data/bak_boot.img';     sz = 16777216; pk = 'bak_boot.img' },
+    @{ n = 'logo';     f = '/data/bak_logo.img';     sz = 8388608;  pk = 'bak_logo.img' },
+    @{ n = 'misc';     f = '/data/bak_misc.img';     sz = 2097152;  pk = 'bak_misc.img' },
+    @{ n = 'recovery'; f = '/data/bak_recovery.img'; sz = 16777216; pk = 'bak_recovery.img' }
   )
   foreach ($m in $maps) {
+    $t = AdbS "ls -l $($m.f)"
+    if ($t -match ("\s+" + $m.sz + "\s+")) {
+      OutL "$($m.n) 盒子里已有备份，跳过" 'i'
+      continue
+    }
     OutL "读取 $($m.n) ..."
     $o = AdbS "dd if=$BN/$($m.n) of=$($m.f)"
     if ($o -notmatch 'records out') {
@@ -242,11 +254,14 @@ function DoBackup {
 
   Banner '回传到电脑'
   foreach ($m in $maps) {
-    $name = $m.f -replace '^.*/', ''
-    $dst = Join-Path $Cfg.Backup $name
+    $dst = Join-Path $Cfg.Backup $m.pk
+    if ((Test-Path $dst) -and ((Get-Item $dst).Length -eq $m.sz)) {
+      OutL "  $($m.pk) 电脑上已有，跳过" 'i'
+      continue
+    }
     $null = & $Cfg.Adb -s $Cfg.Serial pull $m.f $Cfg.Backup 2>&1
-    if (Test-Path $dst) { OutL "  已保存 $name（$((Get-Item $dst).Length) 字节）" 's' }
-    else { OutL "  $name 拉取失败" 'w' }
+    if (Test-Path $dst) { OutL "  已保存 $($m.pk)（$((Get-Item $dst).Length) 字节）" 's' }
+    else { OutL "  $($m.pk) 拉取失败" 'w' }
   }
   return $true
 }
@@ -255,7 +270,19 @@ function EnsureBoot {
   $bp = Join-Path $Cfg.Payload 'boot.img'
   if (Test-Path $bp) { OutL '本地已有 boot.img，跳过解包'; return $true }
   $z = ZipFind
-  if (-not $z) { OutL '找不到 update.zip，也没有现成的 payload\boot.img' ''; return $false }
+  if (-not $z) {
+    OutL '找不到 update.zip，也没有现成的 payload\boot.img' ''
+    OutL '已经找过这些位置：' 'w'
+    OutL "  1) $($Cfg.Root)\update.zip"
+    OutL "  2) $($Cfg.Root)\upgrade\update.zip"
+    OutL "  3) $($Cfg.Payload)\update.zip"
+    OutL '  4) D: 到 Z: 每个盘的 \update.zip 和 \upgrade\update.zip'
+    OutL '三种解决办法：' 's'
+    OutL '  a. 把 update.zip 直接拖进工具所在文件夹'
+    OutL '  b. 插好 U 盘，确认盘符后把包放根目录'
+    OutL '  c. 点左边【选择刷机包】手动指定文件'
+    return $false
+  }
   OutL "从 $z 解出 boot.img 和 logo.img"
   $n = ZipExpand $z $Cfg.Payload @('boot.img', 'logo.img')
   if (-not (Test-Path $bp)) { OutL '解包后没有 boot.img' ''; return $false }
@@ -270,7 +297,13 @@ function DoBootLogo {
 
   $bak = Join-Path $Cfg.Backup 'bak_boot.img'
   if (-not (Test-Path $bak)) {
-    OutL '电脑上没有原机 boot 备份，先拉一份'
+    OutL '电脑上没有原机 boot 备份，先在盒子里补做'
+    $t = AdbS 'ls -l /data/bak_boot.img'
+    if ($t -notmatch '\s+16777216\s+') {
+      $o0 = AdbS "dd if=$BN/boot of=/data/bak_boot.img"
+      if ($o0 -notmatch 'records out') { OutL "备份失败：$o0" ''; return $false }
+    }
+    OutL '拉取备份到电脑 ...'
     $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_boot.img $Cfg.Backup 2>&1
   }
   if (-not (Test-Path $bak)) {
@@ -512,7 +545,7 @@ try {
 
 # ============ 界面 ============
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'CM201-2 刷机工具  v2.2'
+$form.Text = 'CM201-2 刷机工具  v2.3'
 $form.ClientSize = New-Object System.Drawing.Size(984, 668)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 600)
 $form.StartPosition = 'CenterScreen'
@@ -577,6 +610,14 @@ $lblStatus.AutoSize = $false
 $lblStatus.TextAlign = 'MiddleLeft'
 $status.Controls.Add($lblStatus)
 
+$lblZip = New-Object System.Windows.Forms.Label
+$lblZip.Text = '刷机包：自动搜索'
+$lblZip.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$lblZip.ForeColor = Col '#7C7C85'
+$lblZip.AutoSize = $false
+$lblZip.TextAlign = 'MiddleRight'
+$status.Controls.Add($lblZip)
+
 $form.Controls.Add($log)
 $form.Controls.Add($nav)
 $form.Controls.Add($hdr)
@@ -599,7 +640,7 @@ foreach ($a in $acts) {
   $b = New-Object System.Windows.Forms.Button
   $b.Text = "   $($a.t)"
   $b.Tag = $a.k
-  $b.Size = New-Object System.Drawing.Size(172, 40)
+  $b.Size = New-Object System.Drawing.Size(172, 38)
   $b.Location = New-Object System.Drawing.Point(12, $y)
   $b.FlatStyle = 'Flat'
   $b.FlatAppearance.BorderSize = 1
@@ -614,8 +655,35 @@ foreach ($a in $acts) {
   $b.Add_Click({ Start-CmTask $kk }.GetNewClosure())
   $nav.Controls.Add($b)
   $script:NavButtons += $b
-  $y += 48
+  $y += 44
 }
+
+$btnZip = New-Object System.Windows.Forms.Button
+$btnZip.Text = '   选择刷机包'
+$btnZip.Size = New-Object System.Drawing.Size(172, 28)
+$btnZip.FlatStyle = 'Flat'
+$btnZip.FlatAppearance.BorderSize = 1
+$btnZip.FlatAppearance.BorderColor = Col '#33333A'
+$btnZip.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
+$btnZip.BackColor = Col '#202026'
+$btnZip.ForeColor = Col '#8C8C95'
+$btnZip.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$btnZip.TextAlign = 'MiddleLeft'
+$btnZip.Cursor = 'Hand'
+$btnZip.Add_Click({
+  $dlg = New-Object System.Windows.Forms.OpenFileDialog
+  $dlg.Title = '选择刷机包 update.zip'
+  $dlg.Filter = '刷机包 (*.zip)|*.zip|所有文件 (*.*)|*.*'
+  try { $dlg.InitialDirectory = $script:Root } catch { }
+  if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    $script:cfg.Zip = $dlg.FileName
+    Save-Cfg
+    Update-ZipLabel
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|s|刷机包已指定：$($dlg.FileName)"
+    Set-Stat '刷机包已更新' 's'
+  }
+})
+$nav.Controls.Add($btnZip)
 
 $btnCfg = New-Object System.Windows.Forms.Button
 $btnCfg.Text = '   配置文件'
@@ -653,24 +721,52 @@ function Layout-Ui {
   $hdr.SetBounds(0, 0, $w, 76)
   $status.SetBounds(0, ($h - 36), $w, 36)
   $nav.SetBounds(0, 76, 196, ($h - 112))
+
   $log.SetBounds(204, 84, ($w - 212), ($h - 120))
 
   $lblDot.Location = New-Object System.Drawing.Point(($w - 130), 24)
   $lblConn.Location = New-Object System.Drawing.Point(($w - 112), 27)
 
-  $lblStatus.SetBounds(0, 0, $w, 36)
   $nh = $h - 112
-  $btnBak.SetBounds(12, ($nh - 42), 172, 30)
-  $btnCfg.SetBounds(12, ($nh - 78), 172, 30)
+  $btnBak.SetBounds(12, ($nh - 36), 172, 28)
+  $btnCfg.SetBounds(12, ($nh - 70), 172, 28)
+  $btnZip.SetBounds(12, ($nh - 104), 172, 28)
+
+  $sw = [int]($w * 0.55)
+  $lblStatus.SetBounds(0, 0, $sw, 36)
+  $lblZip.SetBounds($sw, 0, ($w - $sw - 14), 36)
 }
 
 $form.Add_Resize({ Layout-Ui })
 Layout-Ui
 
+function Save-Cfg {
+  $lines = @(
+    ('IP=' + $script:cfg.Serial),
+    ('ADB=' + $script:cfg.Adb),
+    ('CUSTOM_REC=' + $script:cfg.CustomRec),
+    ('ZIP=' + $script:cfg.Zip)
+  )
+  try {
+    [System.IO.File]::WriteAllText($script:CfgPath, (($lines -join "`r`n") + "`r`n"), [System.Text.Encoding]::Default)
+  } catch { }
+}
+
+function Update-ZipLabel {
+  if ($script:cfg.Zip -and (Test-Path $script:cfg.Zip)) {
+    $lblZip.Text = ('刷机包：' + (Split-Path -Leaf $script:cfg.Zip) + '   ')
+    $lblZip.ForeColor = Col '#22C55E'
+  } else {
+    $lblZip.Text = '刷机包：自动搜索   '
+    $lblZip.ForeColor = Col '#7C7C85'
+  }
+}
+
 function Set-Busy([bool]$b) {
   foreach ($x in $script:NavButtons) { $x.Enabled = -not $b }
   $btnCfg.Enabled = -not $b
   $btnBak.Enabled = -not $b
+  $btnZip.Enabled = -not $b
 }
 
 function Set-Stat([string]$t, [string]$lv = 'i') {
@@ -817,7 +913,7 @@ function Start-CmTask([string]$act) {
 }
 
 # ============ 开场 ============
-Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.2"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.3"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
 Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
