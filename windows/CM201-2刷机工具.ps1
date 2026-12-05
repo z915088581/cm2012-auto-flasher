@@ -1,0 +1,833 @@
+﻿# CM201-2 刷机工具 - 按钮式界面 v2.2
+# 依赖：Windows 自带 PowerShell 5.1 + .NET Framework（无需安装任何东西）
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+[System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
+
+$ErrorActionPreference = 'Continue'
+
+# ============ 路径与配置 ============
+$script:Root = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
+$script:Payload = Join-Path $script:Root 'payload'
+$script:BackupDir = Join-Path $script:Root 'backup'
+$script:CfgPath = Join-Path $script:Root 'config.txt'
+
+foreach ($d in @($script:Payload, $script:BackupDir)) {
+  if (-not (Test-Path $d)) { $null = New-Item -ItemType Directory -Path $d -Force }
+}
+
+$cfg = @{
+  Root      = $script:Root
+  Payload   = $script:Payload
+  Backup    = $script:BackupDir
+  Adb       = ''
+  Serial    = '192.168.3.185:5555'
+  CustomRec = ''
+  Zip       = ''
+}
+
+if (-not (Test-Path $script:CfgPath)) {
+  $seed = "IP=192.168.3.185:5555`r`nADB=`r`nCUSTOM_REC=`r`n"
+  [System.IO.File]::WriteAllText($script:CfgPath, $seed, [System.Text.Encoding]::Default)
+}
+
+if (Test-Path $script:CfgPath) {
+  foreach ($line in (Get-Content $script:CfgPath -Encoding Default)) {
+    if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+      $k = $matches[1].Trim()
+      $v = $matches[2].Trim()
+      if ($k -ieq 'IP' -and $v) { $cfg.Serial = $v }
+      if ($k -ieq 'ADB' -and $v) { $cfg.Adb = $v }
+      if ($k -ieq 'CUSTOM_REC' -and $v) { $cfg.CustomRec = $v }
+    }
+  }
+}
+
+# 自动找 adb.exe
+if (-not $cfg.Adb -or -not (Test-Path $cfg.Adb)) {
+  $cfg.Adb = ''
+  foreach ($c in @((Join-Path $script:Root 'adb.exe'),
+                   (Join-Path $script:Root 'tools\adb.exe'),
+                   (Join-Path $script:Root 'platform-tools\adb.exe'))) {
+    if (Test-Path $c) { $cfg.Adb = $c; break }
+  }
+  if (-not $cfg.Adb) {
+    $w = Get-Command adb.exe -ErrorAction SilentlyContinue
+    if ($w) { $cfg.Adb = $w.Source }
+  }
+}
+
+function Col([string]$h) { return [System.Drawing.ColorTranslator]::FromHtml($h) }
+
+# ============ 后台引擎（自包含，跑在独立 Runspace） ============
+$script:Engine = @'
+param($Sync, $Cfg, $Action)
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+function OutL {
+  param([string]$t, [string]$lv = 'i')
+  $Sync.LogQueue.Enqueue("$(Get-Date -Format 'HH:mm:ss')|$lv|$t")
+}
+
+function Banner {
+  param([string]$t)
+  $Sync.LogQueue.Enqueue("$(Get-Date -Format 'HH:mm:ss')|sep|$t")
+}
+
+function AdbR {
+  param([string[]]$ArgList)
+  $all = @()
+  if ($Cfg.Serial) { $all += @('-s', $Cfg.Serial) }
+  $all += $ArgList
+  $o = & $Cfg.Adb @all 2>&1
+  return (($o | Out-String).Trim())
+}
+
+function AdbS {
+  param([string]$Cmd)
+  return (AdbR @('shell', $Cmd))
+}
+
+function LinkCheck {
+  $null = & $Cfg.Adb kill-server 2>&1
+  $null = & $Cfg.Adb start-server 2>&1
+  $null = & $Cfg.Adb connect $Cfg.Serial 2>&1
+  Start-Sleep -Milliseconds 350
+  $d = (& $Cfg.Adb devices 2>&1 | Out-String)
+  if ($d -notmatch ([regex]::Escape($Cfg.Serial) + '\s+device')) {
+    OutL "连不上 $($Cfg.Serial)"
+    OutL '先在 CMD 执行 taskkill /f /im adb.exe 再重试' 'w'
+    return $false
+  }
+  OutL "已连接 $($Cfg.Serial)" 's'
+  $Sync.Ok = $true
+  $id = AdbS 'id'
+  if ($id -notmatch 'uid=0') {
+    OutL "shell 不是 root：$id" ''
+    return $false
+  }
+  OutL 'root 权限正常' 's'
+  return $true
+}
+
+function ZipFind {
+  if ($Cfg.Zip -and (Test-Path $Cfg.Zip)) { return $Cfg.Zip }
+  $p = Join-Path $Cfg.Root 'update.zip'
+  if (Test-Path $p) { return $p }
+  foreach ($d in @('D','E','F','G','H','I')) {
+    foreach ($s in @("${d}:\update.zip", "${d}:\upgrade\update.zip")) {
+      if (Test-Path $s) { return $s }
+    }
+  }
+  return $null
+}
+
+function ZipExpand {
+  param([string]$Zip, [string]$Out, [string[]]$Items)
+  if (-not (Test-Path $Out)) { $null = New-Item -ItemType Directory -Path $Out -Force }
+  $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+  $n = 0
+  try {
+    foreach ($e in $z.Entries) {
+      if ($e.FullName.EndsWith('/')) { continue }
+      $hit = $false
+      foreach ($w in $Items) {
+        if ($w -eq 'system') {
+          if ($e.FullName -like 'system/*') { $hit = $true }
+        } elseif ($e.FullName -eq $w) { $hit = $true }
+      }
+      if (-not $hit) { continue }
+      $rel = $e.FullName -replace '/', '\'
+      $dest = Join-Path $Out $rel
+      $dir = Split-Path -Parent $dest
+      if (-not (Test-Path $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+      $n++
+    }
+  } finally {
+    $z.Dispose()
+  }
+  return $n
+}
+
+function PermBuild {
+  param([string]$Zip, [string]$Out)
+  $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.AppendLine('#!/system/bin/sh')
+  try {
+    foreach ($e in $z.Entries) {
+      if ($e.FullName -notlike 'system/*') { continue }
+      if ($e.FullName.EndsWith('/')) { continue }
+      $raw = ($e.ExternalAttributes -shr 16) -band 0xFFF
+      if ($raw -eq 0) { $raw = 0x1A4 }
+      $mode = [Convert]::ToString($raw, 8).PadLeft(3, '0')
+      [void]$sb.AppendLine("chmod $mode '/$($e.FullName)' 2>/dev/null")
+    }
+  } finally { $z.Dispose() }
+  $txt = $sb.ToString().Replace("`r`n", "`n")
+  [System.IO.File]::WriteAllText($Out, $txt, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function KernStr {
+  param([string]$Img)
+  if (-not (Test-Path $Img)) { return '' }
+  $b = [System.IO.File]::ReadAllBytes($Img)
+  $s = [System.Text.Encoding]::ASCII.GetString($b)
+  $m = [regex]::Match($s, 'Linux-[0-9A-Za-z_.]+')
+  if ($m.Success) { return $m.Value }
+  return ''
+}
+
+function RecCheck {
+  param([string]$Img, [string]$Ref, [int]$PartSize = 16777216)
+  if (-not (Test-Path $Img)) { OutL '镜像文件不存在' ''; return $null }
+  $fi = Get-Item $Img
+  if ($fi.Length -gt $PartSize) { OutL "文件 $($fi.Length) 字节，超过分区容量 $PartSize" ''; return $null }
+  if ($fi.Length -lt 4194304) { OutL "文件只有 $($fi.Length) 字节，不像 recovery 镜像" ''; return $null }
+  $fs = [System.IO.File]::OpenRead($Img)
+  $buf = New-Object byte[] 64
+  $null = $fs.Read($buf, 0, 64)
+  $fs.Close()
+  $a8 = [System.Text.Encoding]::ASCII.GetString($buf, 0, 8)
+  $u32 = [BitConverter]::ToUInt32($buf, 0)
+  $fmt = ''
+  if ($a8.StartsWith('ANDROID!')) { $fmt = 'boot_v0' }
+  elseif ($u32 -eq 0x27051956) { $fmt = 'uimage' }
+  else { OutL "文件头不是 boot/uImage 格式：$a8" ''; return $null }
+  $k = KernStr $Img
+  $md5 = (Get-FileHash -Algorithm MD5 -Path $Img).Hash.ToLower()
+  $rk = ''
+  if ($Ref -and (Test-Path $Ref)) { $rk = KernStr $Ref }
+  return [pscustomobject]@{
+    Size = $fi.Length; Format = $fmt; Kernel = $k; Md5 = $md5
+    RefKernel = $rk
+    Mismatch = [bool]($rk -and $k -and ($rk -ne $k))
+  }
+}
+
+$BN = '/dev/block/platform/soc/by-name'
+
+function DoBackup {
+  Banner '备份关键分区'
+  if (-not (LinkCheck)) { return $false }
+  $maps = @(
+    @{ n = 'boot';     f = '/data/bak_boot.img' },
+    @{ n = 'logo';     f = '/data/bak_logo.img' },
+    @{ n = 'misc';     f = '/data/bak_misc.img' },
+    @{ n = 'recovery'; f = '/data/bak_recovery.img' }
+  )
+  foreach ($m in $maps) {
+    OutL "读取 $($m.n) ..."
+    $o = AdbS "dd if=$BN/$($m.n) of=$($m.f)"
+    if ($o -notmatch 'records out') {
+      OutL "dd 失败：$o" ''
+      return $false
+    }
+    OutL "$($m.n) 备份完成" 's'
+  }
+  Start-Sleep -Milliseconds 400
+  $ls = AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img'
+  OutL $ls
+  if ($ls -notmatch '16777216') {
+    OutL 'boot 备份字节数不对，备份没成功' ''
+    return $false
+  }
+  OutL '字节数校验通过' 's'
+
+  Banner '回传到电脑'
+  foreach ($m in $maps) {
+    $name = $m.f -replace '^.*/', ''
+    $dst = Join-Path $Cfg.Backup $name
+    $null = & $Cfg.Adb -s $Cfg.Serial pull $m.f $Cfg.Backup 2>&1
+    if (Test-Path $dst) { OutL "  已保存 $name（$((Get-Item $dst).Length) 字节）" 's' }
+    else { OutL "  $name 拉取失败" 'w' }
+  }
+  return $true
+}
+
+function EnsureBoot {
+  $bp = Join-Path $Cfg.Payload 'boot.img'
+  if (Test-Path $bp) { OutL '本地已有 boot.img，跳过解包'; return $true }
+  $z = ZipFind
+  if (-not $z) { OutL '找不到 update.zip，也没有现成的 payload\boot.img' ''; return $false }
+  OutL "从 $z 解出 boot.img 和 logo.img"
+  $n = ZipExpand $z $Cfg.Payload @('boot.img', 'logo.img')
+  if (-not (Test-Path $bp)) { OutL '解包后没有 boot.img' ''; return $false }
+  OutL "解出 $n 个条目" 's'
+  return $true
+}
+
+function DoBootLogo {
+  Banner '写入 boot + logo'
+  $bp = Join-Path $Cfg.Payload 'boot.img'
+  $lp = Join-Path $Cfg.Payload 'logo.img'
+
+  $bak = Join-Path $Cfg.Backup 'bak_boot.img'
+  if (-not (Test-Path $bak)) {
+    OutL '电脑上没有原机 boot 备份，先拉一份'
+    $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_boot.img $Cfg.Backup 2>&1
+  }
+  if (-not (Test-Path $bak)) {
+    OutL '盒子 /data 里也没有，现在补做备份'
+    $o = AdbS "dd if=$BN/boot of=/data/bak_boot.img"
+    if ($o -notmatch 'records out') { OutL "备份失败：$o" ''; return $false }
+    $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_boot.img $Cfg.Backup 2>&1
+  }
+  if (-not (Test-Path $bak)) {
+    OutL '拿不到原机 boot 备份，拒绝写入' ''
+    return $false
+  }
+  OutL "原机 boot 备份：$((Get-Item $bak).Length) 字节" 's'
+
+  $k1 = KernStr $bak
+  $k2 = KernStr $bp
+  OutL "原机内核：$(if($k1){$k1}else{'(读不出)'})"
+  OutL "新包内核：$(if($k2){$k2}else{'(读不出)'})"
+  if (-not $k1) { OutL '读不出原机内核串，无法判断，中止' ''; return $false }
+  if ($k1 -ne $k2) { OutL '内核标识不一致，这个 boot.img 不是给这台机器的，中止' ''; return $false }
+  OutL '内核标识一致' 's'
+
+  OutL '推送到盒子 ...'
+  $null = & $Cfg.Adb -s $Cfg.Serial push $bp /data/new_boot.img 2>&1
+  $rs = [string](AdbS 'wc -c < /data/new_boot.img')
+  $lsz = (Get-Item $bp).Length
+  if ($rs.Trim() -ne "$lsz") { OutL "推送不完整：本地 $lsz / 盒子 $($rs.Trim())" ''; return $false }
+  OutL '推送字节数一致' 's'
+
+  $o = AdbS "dd if=/data/new_boot.img of=$BN/boot"
+  if ($o -notmatch 'records out') { OutL "写 boot 失败：$o" ''; return $false }
+  OutL 'boot 已写入' 's'
+
+  if (Test-Path $lp) {
+    OutL '写 logo ...'
+    $null = & $Cfg.Adb -s $Cfg.Serial push $lp /data/new_logo.img 2>&1
+    $o = AdbS "dd if=/data/new_logo.img of=$BN/logo"
+    if ($o -notmatch 'records out') { OutL "写 logo 失败：$o" 'w' }
+    else { OutL 'logo 已写入' 's' }
+  } else {
+    OutL '包里没有 logo.img，跳过' 'w'
+  }
+  return $true
+}
+
+function DoSystem {
+  Banner '部署 system'
+  $src = Join-Path $Cfg.Payload 'system'
+
+  $df = AdbS 'df /system'
+  OutL $df
+
+  $unz = AdbS 'ls /system/bin/unzip'
+  $useBox = [bool]($unz -match '/system/bin/unzip')
+
+  if ($useBox) {
+    $mounts = AdbS 'ls /mnt'
+    $u = $null
+    if ($mounts -match 'sda') { $u = '/mnt/sda/sda1' }
+    if ($u) {
+      $zp = "$u/upgrade/update.zip"
+      $t = AdbS "ls -l $zp"
+      if ($t -match 'update\.zip') {
+        OutL '盒子里有 unzip，U 盘也有包，直接在盒内解压（权限自动保留）' 's'
+        $null = AdbS 'mount -o remount,rw /system'
+        $o = AdbS "cd / && unzip -o '$zp' 'system/*'"
+        OutL $o
+        if ($o -match 'No such file|not found|error') { OutL '盒内解压报错' ''; return $false }
+        $null = AdbS 'sync'
+        OutL 'system 已覆盖完成' 's'
+        return $true
+      }
+    }
+  }
+
+  OutL '改走电脑推送（会慢一些）'
+  if (-not (Test-Path $src)) {
+    $z = ZipFind
+    if (-not $z) { OutL '找不到 update.zip' ''; return $false }
+    OutL '正在解压 system 目录树，约一分钟 ...'
+    $n = ZipExpand $z $Cfg.Payload @('system')
+    OutL "解出 $n 个文件"
+    if (-not (Test-Path $src)) { OutL '解包失败，没有 system 目录' ''; return $false }
+  }
+
+  $null = AdbS 'mount -o remount,rw /system'
+  OutL '推送中，不要断电 ...' 'w'
+  $pushed = & $Cfg.Adb -s $Cfg.Serial push "$src\." '/system' 2>&1
+  OutL (($pushed | Out-String).Trim())
+
+  $z = ZipFind
+  if ($z) {
+    $fp = Join-Path $Cfg.Root 'fixperm.sh'
+    PermBuild $z $fp
+    if (Test-Path $fp) {
+      $null = & $Cfg.Adb -s $Cfg.Serial push $fp /data/fixperm.sh 2>&1
+      OutL '按包内属性修正权限 ...'
+      $null = AdbS 'sh /data/fixperm.sh'
+      $null = AdbS 'rm -f /data/fixperm.sh'
+      OutL '权限已修正' 's'
+    }
+  }
+  $null = AdbS 'sync'
+  OutL 'system 部署完成' 's'
+  return $true
+}
+
+function DoRecovery {
+  Banner '写入 recovery'
+  $rec = "$BN/recovery"
+  $partSz = 16777216
+
+  $refBak = Join-Path $Cfg.Backup 'bak_recovery.img'
+  if (-not (Test-Path $refBak)) {
+    OutL '备份原机 recovery ...'
+    $o = AdbS "dd if=$rec of=/data/bak_recovery.img"
+    if ($o -notmatch 'records out') { OutL '备份失败，停止' ''; return $false }
+    $null = & $Cfg.Adb -s $Cfg.Serial pull /data/bak_recovery.img $Cfg.Backup 2>&1
+    OutL '备份完成' 's'
+  }
+
+  $img = ''
+  if ($Cfg.CustomRec -and (Test-Path $Cfg.CustomRec)) { $img = $Cfg.CustomRec }
+  if (-not $img) {
+    $p = Join-Path $Cfg.Payload 'recovery.img'
+    if (Test-Path $p) { $img = $p }
+  }
+  if (-not $img) {
+    $z = ZipFind
+    if ($z) {
+      OutL '从 update.zip 里取 recovery.img'
+      $null = ZipExpand $z $Cfg.Payload @('recovery.img')
+      $p = Join-Path $Cfg.Payload 'recovery.img'
+      if (Test-Path $p) { $img = $p }
+    }
+  }
+  if (-not $img) { OutL '找不到 recovery.img，把它放到 payload 目录或在配置里写 CUSTOM_REC' ''; return $false }
+  OutL "待写镜像：$img"
+
+  $ck = RecCheck $img $refBak $partSz
+  if (-not $ck) { return $false }
+  OutL "大小 $($ck.Size) 字节 / 格式 $($ck.Format) / MD5 $($ck.Md5)" 's'
+  if ($ck.Kernel) { OutL "内核：$($ck.Kernel)" }
+  if ($ck.RefKernel) { OutL "原机内核：$($ck.RefKernel)" }
+  if ($ck.Mismatch) { OutL '内核标识与原机 rec 不一致，这个镜像可能是给别的机型的，仍然继续（后果自负）' 'w' }
+
+  $null = & $Cfg.Adb -s $Cfg.Serial push $img /data/new_recovery.img 2>&1
+  $psz = [string](AdbS 'wc -c < /data/new_recovery.img')
+  if ($psz.Trim() -ne "$($ck.Size)") { OutL "推送不完整：盒子端 $($psz.Trim())" ''; return $false }
+  OutL '推送字节数一致' 's'
+
+  $o = AdbS "dd if=/data/new_recovery.img of=$rec"
+  if ($o -notmatch 'records out') { OutL "写入失败：$o" ''; return $false }
+  $null = AdbS 'sync'
+  OutL 'recovery 已写入' 's'
+
+  OutL '回读比对 ...'
+  $null = AdbS "head -c $($ck.Size) $rec > /data/rb_rec.bin"
+  $m2 = AdbS 'md5sum /data/rb_rec.bin'
+  $bm = ''
+  if ($m2 -match '^([0-9a-fA-F]{32})') { $bm = $matches[1].ToLower() }
+  if (-not $bm) {
+    OutL '盒子缺少 head 或 md5sum，跳过回读校验' 'w'
+  } elseif ($bm -eq $ck.Md5) {
+    OutL "回读 MD5 一致：$bm" 's'
+  } else {
+    OutL "回读不一致：写入 $($ck.Md5) / 回读 $bm，建议立即回滚" ''
+  }
+  $null = AdbS 'rm -f /data/rb_rec.bin /data/new_recovery.img'
+  return $true
+}
+
+function DoRestore {
+  Banner '回滚'
+  $pairs = @(
+    @{ n = 'boot';     f = '/data/bak_boot.img' },
+    @{ n = 'logo';     f = '/data/bak_logo.img' },
+    @{ n = 'recovery'; f = '/data/bak_recovery.img' }
+  )
+  foreach ($p in $pairs) {
+    $t = AdbS "ls -l $($p.f)"
+    if ($t -match 'No such file') { OutL "$($p.n) 没有备份，跳过" 'w'; continue }
+    $o = AdbS "dd if=$($p.f) of=$BN/$($p.n)"
+    if ($o -match 'records out') { OutL "$($p.n) 已还原" 's' }
+    else { OutL "$($p.n) 还原失败" '' }
+  }
+  $null = AdbS 'sync'
+  return $true
+}
+
+function DoEnv {
+  Banner '环境检测'
+  if (-not (LinkCheck)) { return $false }
+  Banner '/system 容量'
+  OutL (AdbS 'df /system')
+  Banner '分区映射'
+  OutL (AdbS 'ls -l /dev/block/platform/soc/by-name')
+  Banner '盒子里的备份'
+  OutL (AdbS 'ls -l /data/bak_boot.img /data/bak_logo.img /data/bak_misc.img /data/bak_recovery.img')
+  Banner '/data 剩余空间'
+  OutL (AdbS 'df /data')
+  return $true
+}
+
+function DoFull {
+  Banner '一键完整刷机'
+  OutL '流程：备份 → boot+logo → system → 重启'
+  if (-not (LinkCheck)) { return $false }
+  if (-not (DoBackup)) { OutL '备份阶段失败，已停止，未做任何写入' ''; return $false }
+  if (-not (EnsureBoot)) { return $false }
+  if (-not (DoBootLogo)) { OutL '引导写入失败，已停止' ''; return $false }
+  if (-not (DoSystem)) { OutL 'system 部署失败，已停止' ''; return $false }
+  $null = AdbS 'sync'
+  Banner '全部完成'
+  OutL '5 秒后自动重启，期间可关闭窗口取消' 'w'
+  Start-Sleep -Seconds 5
+  $null = AdbR @('reboot')
+  OutL '已发送重启命令' 's'
+  return $true
+}
+
+try {
+  switch ($Action) {
+    'env'      { $null = DoEnv }
+    'backup'   { $null = DoBackup }
+    'bootlogo' { if ((LinkCheck) -and (EnsureBoot)) { $null = DoBootLogo } }
+    'recovery' { if (LinkCheck) { $null = DoRecovery } }
+    'system'   { if (LinkCheck) { $null = DoSystem } }
+    'restore'  { if (LinkCheck) { $null = DoRestore } }
+    'full'     { $null = DoFull }
+  }
+} catch {
+  OutL ("发生异常：" + $_.Exception.Message) ''
+  if ($_.ScriptStackTrace) { OutL $_.ScriptStackTrace 'w' }
+} finally {
+  $Sync.Done = $true
+}
+'@
+
+# ============ 界面 ============
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'CM201-2 刷机工具  v2.2'
+$form.ClientSize = New-Object System.Drawing.Size(984, 668)
+$form.MinimumSize = New-Object System.Drawing.Size(860, 600)
+$form.StartPosition = 'CenterScreen'
+$form.BackColor = Col '#17171A'
+$form.ForeColor = Col '#E8E8EA'
+$form.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+
+$hdr = New-Object System.Windows.Forms.Panel
+$hdr.BackColor = Col '#1F1F24'
+
+$lblTitle = New-Object System.Windows.Forms.Label
+$lblTitle.Text = 'CM201-2 刷机工具'
+$lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei', 17, [System.Drawing.FontStyle]::Bold)
+$lblTitle.ForeColor = Col '#F5F5F7'
+$lblTitle.AutoSize = $true
+$lblTitle.Location = New-Object System.Drawing.Point(24, 14)
+$hdr.Controls.Add($lblTitle)
+
+$lblSub = New-Object System.Windows.Forms.Label
+$lblSub.Text = 'Hi3798MV300  ·  8GB eMMC  ·  纯 adb 直写分区'
+$lblSub.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$lblSub.ForeColor = Col '#7C7C85'
+$lblSub.AutoSize = $true
+$lblSub.Location = New-Object System.Drawing.Point(26, 48)
+$hdr.Controls.Add($lblSub)
+
+$lblDot = New-Object System.Windows.Forms.Label
+$lblDot.Text = [char]0x25CF
+$lblDot.Font = New-Object System.Drawing.Font('Segoe UI', 12)
+$lblDot.ForeColor = Col '#6B6B72'
+$lblDot.AutoSize = $true
+$hdr.Controls.Add($lblDot)
+
+$lblConn = New-Object System.Windows.Forms.Label
+$lblConn.Text = '未连接'
+$lblConn.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$lblConn.ForeColor = Col '#9A9AA2'
+$lblConn.AutoSize = $true
+$hdr.Controls.Add($lblConn)
+
+$nav = New-Object System.Windows.Forms.Panel
+$nav.BackColor = Col '#1B1B1F'
+
+$log = New-Object System.Windows.Forms.RichTextBox
+$log.BackColor = Col '#111114'
+$log.ForeColor = Col '#D6D6DA'
+$log.BorderStyle = 'None'
+$log.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+$log.ReadOnly = $true
+$log.WordWrap = $false
+$log.ScrollBars = 'Both'
+$log.DetectUrls = $false
+
+$status = New-Object System.Windows.Forms.Panel
+$status.BackColor = Col '#1F1F24'
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Text = '  就绪'
+$lblStatus.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$lblStatus.ForeColor = Col '#9A9AA2'
+$lblStatus.AutoSize = $false
+$lblStatus.TextAlign = 'MiddleLeft'
+$status.Controls.Add($lblStatus)
+
+$form.Controls.Add($log)
+$form.Controls.Add($nav)
+$form.Controls.Add($hdr)
+$form.Controls.Add($status)
+
+$script:NavButtons = @()
+
+$acts = @(
+  @{ k = 'env';      t = '环境检测';        c = '#3B82F6' },
+  @{ k = 'full';     t = '一键完整刷机';    c = '#EF4444' },
+  @{ k = 'bootlogo'; t = '只刷 boot + logo'; c = '#DADADE' },
+  @{ k = 'recovery'; t = '只刷 recovery';   c = '#DADADE' },
+  @{ k = 'system';   t = '只部署 system';   c = '#DADADE' },
+  @{ k = 'backup';   t = '备份全部分区';    c = '#22C55E' },
+  @{ k = 'restore';  t = '回滚';            c = '#F59E0B' }
+)
+
+$y = 12
+foreach ($a in $acts) {
+  $b = New-Object System.Windows.Forms.Button
+  $b.Text = "   $($a.t)"
+  $b.Tag = $a.k
+  $b.Size = New-Object System.Drawing.Size(172, 40)
+  $b.Location = New-Object System.Drawing.Point(12, $y)
+  $b.FlatStyle = 'Flat'
+  $b.FlatAppearance.BorderSize = 1
+  $b.FlatAppearance.BorderColor = Col '#33333A'
+  $b.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
+  $b.BackColor = Col '#24242A'
+  $b.ForeColor = Col $a.c
+  $b.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+  $b.TextAlign = 'MiddleLeft'
+  $b.Cursor = 'Hand'
+  $kk = $a.k
+  $b.Add_Click({ Start-CmTask $kk }.GetNewClosure())
+  $nav.Controls.Add($b)
+  $script:NavButtons += $b
+  $y += 48
+}
+
+$btnCfg = New-Object System.Windows.Forms.Button
+$btnCfg.Text = '   配置文件'
+$btnCfg.Size = New-Object System.Drawing.Size(172, 30)
+$btnCfg.FlatStyle = 'Flat'
+$btnCfg.FlatAppearance.BorderSize = 1
+$btnCfg.FlatAppearance.BorderColor = Col '#33333A'
+$btnCfg.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
+$btnCfg.BackColor = Col '#202026'
+$btnCfg.ForeColor = Col '#8C8C95'
+$btnCfg.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$btnCfg.TextAlign = 'MiddleLeft'
+$btnCfg.Cursor = 'Hand'
+$btnCfg.Add_Click({ Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $script:CfgPath + '"') })
+$nav.Controls.Add($btnCfg)
+
+$btnBak = New-Object System.Windows.Forms.Button
+$btnBak.Text = '   打开备份夹'
+$btnBak.Size = New-Object System.Drawing.Size(172, 30)
+$btnBak.FlatStyle = 'Flat'
+$btnBak.FlatAppearance.BorderSize = 1
+$btnBak.FlatAppearance.BorderColor = Col '#33333A'
+$btnBak.FlatAppearance.MouseOverBackColor = Col '#2E2E37'
+$btnBak.BackColor = Col '#202026'
+$btnBak.ForeColor = Col '#8C8C95'
+$btnBak.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$btnBak.TextAlign = 'MiddleLeft'
+$btnBak.Cursor = 'Hand'
+$btnBak.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:BackupDir + '"') })
+$nav.Controls.Add($btnBak)
+
+function Layout-Ui {
+  $w = $form.ClientSize.Width
+  $h = $form.ClientSize.Height
+  $hdr.SetBounds(0, 0, $w, 76)
+  $status.SetBounds(0, ($h - 36), $w, 36)
+  $nav.SetBounds(0, 76, 196, ($h - 112))
+  $log.SetBounds(204, 84, ($w - 212), ($h - 120))
+
+  $lblDot.Location = New-Object System.Drawing.Point(($w - 130), 24)
+  $lblConn.Location = New-Object System.Drawing.Point(($w - 112), 27)
+
+  $lblStatus.SetBounds(0, 0, $w, 36)
+  $nh = $h - 112
+  $btnBak.SetBounds(12, ($nh - 42), 172, 30)
+  $btnCfg.SetBounds(12, ($nh - 78), 172, 30)
+}
+
+$form.Add_Resize({ Layout-Ui })
+Layout-Ui
+
+function Set-Busy([bool]$b) {
+  foreach ($x in $script:NavButtons) { $x.Enabled = -not $b }
+  $btnCfg.Enabled = -not $b
+  $btnBak.Enabled = -not $b
+}
+
+function Set-Stat([string]$t, [string]$lv = 'i') {
+  $lblStatus.Text = "  $t"
+  $map = @{ i = '#9A9AA2'; s = '#22C55E'; e = '#EF4444'; w = '#F59E0B'; r = '#3B82F6' }
+  $col = $map[$lv]
+  if (-not $col) { $col = '#9A9AA2' }
+  $lblStatus.ForeColor = Col $col
+}
+
+$script:FntN = New-Object System.Drawing.Font('Consolas', 9.5)
+$script:FntB = New-Object System.Drawing.Font('Consolas', 9.5, [System.Drawing.FontStyle]::Bold)
+$script:LogMax = 40000
+
+function Add-Line([string]$raw) {
+  $p = $raw -split '\|', 3
+  if ($p.Count -lt 3) { $t = ''; $lv = 'i'; $m = $raw }
+  else { $t = $p[0]; $lv = $p[1]; $m = $p[2] }
+
+  $map = @{
+    i = '#D6D6DA'; s = '#22C55E'; e = '#EF4444'; w = '#F59E0B';
+    sep = '#60A5FA'; ok = '#22C55E'
+  }
+  $col = $map[$lv]
+  if (-not $col) { $col = '#D6D6DA' }
+
+  if ($log.TextLength -gt $script:LogMax) {
+    $log.Clear()
+    $log.SelectionColor = Col '#6B6B72'
+    $log.AppendText("（日志过长已清空，最新记录从这里开始）`n")
+  }
+
+  $log.SelectionStart = $log.TextLength
+  $log.SelectionLength = 0
+  $log.SelectionColor = Col $col
+
+  if ($lv -eq 'sep') {
+    $log.SelectionFont = $script:FntB
+    $log.AppendText("`n>> $m`n")
+    $log.SelectionFont = $script:FntN
+  } else {
+    $log.SelectionFont = $script:FntN
+    $log.AppendText("[$t] $m`n")
+  }
+  $log.SelectionColor = Col '#D6D6DA'
+  $log.ScrollToCaret()
+}
+
+function Pump-Ui {
+  if ($script:Sync) {
+    if ($script:Sync.Ok) { $script:Connected = $true }
+    $q = $script:Sync.LogQueue
+    $it = ''
+    try {
+      while ($q.TryDequeue([ref]$it)) { Add-Line $it; $it = '' }
+    } catch { }
+  }
+
+  if ($script:Job) {
+    $done = $false
+    try { $done = [bool]$script:Sync.Done } catch { }
+    if (-not $done) { try { $done = $script:Job.Handle.IsCompleted } catch { $done = $true } }
+
+    if ($done) {
+      try { $null = $script:Job.PS.EndInvoke($script:Job.Handle) }
+      catch { Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|收尾异常：$($_.Exception.Message)" }
+      try { $script:Job.PS.Dispose() } catch { }
+      try { $script:Job.RS.Dispose() } catch { }
+      $script:Job = $null
+      $script:Sync = $null
+      Set-Busy $false
+      Set-Stat '就绪' 'i'
+      if ($script:Connected) {
+        $lblDot.ForeColor = Col '#22C55E'
+        $lblConn.Text = '已连接'
+        $lblConn.ForeColor = Col '#22C55E'
+      }
+    }
+  }
+}
+
+function Start-CmTask([string]$act) {
+  if ($script:Job) { return }
+
+  if (-not $cfg.Adb) {
+    [System.Windows.Forms.MessageBox]::Show(
+      "找不到 adb.exe。`n`n把 adb.exe 放到本目录，或点左边【配置文件】填入完整路径。",
+      '缺少 adb', 'OK', 'Warning') | Out-Null
+    return
+  }
+
+  $ask = @{
+    full     = "将要：备份全部分区 → 写 boot 和 logo → 覆盖 /system → 自动重启。`n`n中途任何一步失败都会立即停下，不会继续往下写。`n`n确定开始吗？"
+    bootlogo = "将要写入 boot 和 logo 两个分区，system 完全不动。`n`n开始前会先比对内核标识，不一致就直接中止。继续吗？"
+    recovery = "将要写入 recovery 分区（16MB）。`n`n写坏只会影响恢复模式，系统仍能正常开机；菜单【回滚】可以还原。继续吗？"
+    system   = "将要用包里的 system 覆盖当前 /system，不重启。`n`n覆盖期间不要断电、不要拔 U 盘。继续吗？"
+    restore  = "将要拿备份把 boot / logo / recovery 覆盖回去。`n`n继续吗？"
+  }
+
+  if ($ask.ContainsKey($act)) {
+    $r = [System.Windows.Forms.MessageBox]::Show($ask[$act], '确认操作', 'YesNo', 'Warning')
+    if ("$r" -ne 'Yes') { return }
+  }
+
+  Set-Busy $true
+  $names = @{
+    env = '环境检测'; full = '一键完整刷机'; bootlogo = '刷写 boot + logo';
+    recovery = '刷写 recovery'; system = '部署 system'; backup = '备份全部分区';
+    restore = '回滚'
+  }
+  Set-Stat "正在执行：$($names[$act])" 'r'
+
+  $sync = [hashtable]::Synchronized(@{
+    LogQueue = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
+    Done     = $false
+    Ok       = $false
+  })
+  $script:Sync = $sync
+
+  $cfgCopy = @{
+    Root = $cfg.Root; Payload = $cfg.Payload; Backup = $cfg.Backup
+    Adb = $cfg.Adb; Serial = $cfg.Serial
+    CustomRec = $cfg.CustomRec; Zip = $cfg.Zip
+  }
+
+  try {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ThreadOptions = 'ReuseThread'
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $null = $ps.AddScript($script:Engine)
+    $null = $ps.AddParameter('Sync', $sync)
+    $null = $ps.AddParameter('Cfg', $cfgCopy)
+    $null = $ps.AddParameter('Action', $act)
+    $h = $ps.BeginInvoke()
+    $script:Job = @{ PS = $ps; Handle = $h; RS = $rs; Act = $act }
+  } catch {
+    Set-Busy $false
+    Set-Stat '启动失败' 'e'
+    Add-Line "$(Get-Date -Format 'HH:mm:ss')|e|无法启动后台任务：$($_.Exception.Message)"
+    $script:Sync = $null
+  }
+}
+
+# ============ 开场 ============
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|sep|CM201-2 刷机工具 v2.2"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|adb：$(if($cfg.Adb){$cfg.Adb}else{'(未找到)'})"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|盒子：$($cfg.Serial)"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|从【环境检测】开始，确认连接和 root 再动手。"
+Add-Line "$(Get-Date -Format 'HH:mm:ss')|i|首次刷机把 update.zip 放本目录，或插上 U 盘让它自己找。"
+
+Set-Stat '就绪' 'i'
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 150
+$timer.Add_Tick({ Pump-Ui })
+$timer.Start()
+
+[void][System.Windows.Forms.Application]::Run($form)
