@@ -29,8 +29,11 @@ windows/
   02_step_by_step.bat      分步菜单，用于排查与回滚
   unpack.ps1               从 update.zip 中按需解出指定文件
   make_perm.ps1            从 zip 记录里还原文件权限（生成 chmod 脚本）
+  03_flash_recovery.bat    【新增】单独刷写 recovery
+  rec_check.ps1            【新增】recovery 镜像校验（格式/大小/内核标识/MD5）
 box/
   deploy_system.sh         放到 U 盘，在盒子 root shell 里一条命令跑完
+  flash_rec.sh             盒子端单独刷 recovery（带备份与回读校验）
 config.example.txt         配置模板，改名 config.txt 后生效
 ```
 
@@ -68,6 +71,39 @@ ADB=D:\platform-tools\adb.exe
 - `boot.img` 与设备 SoC 不匹配会黑屏，只能短接 R37 强刷救砖
 - 部署 system 过程中断电会导致系统无法启动
 - 本工具针对目录式固件包（`system/` 目录树），不适用于 `system.img` / block OTA 包
+
+## 刷写 Recovery（新增）
+
+`windows/03_flash_recovery.bat` 是独立入口，**只动 recovery 分区**（`mmcblk0p3`，16MB），
+不碰 boot / system / userdata。
+
+流程：
+
+```
+连接 → 备份原机 recovery → 定位镜像 → 校验 → 写入 → 回读比对 MD5
+```
+
+镜像来源优先级：
+
+1. `config.txt` 里的 `CUSTOM_REC=` 指向的路径
+2. `payload\recovery.img`
+3. 自动从 `update.zip` 里解出 `recovery.img`
+
+内置校验：
+
+| 检查 | 说明 |
+|---|---|
+| 大小 | 超过 16MB 或小于 4MB 直接拒绝 |
+| 格式 | 必须是 `ANDROID!`（boot v0）或 uImage（magic `0x27051956`） |
+| 内核标识 | 和原机 recovery 的 `Linux-xxx_hi3798xxx` 不一致时告警，需输入 `FORCE` 才继续 |
+| 回读校验 | 写入后用 `head -c` 读回分区，`md5sum` 与源文件比对 |
+
+盒子端等价脚本：`box/flash_rec.sh`，用法 `sh flash_rec.sh /path/recovery.img`。
+
+### 风险
+
+recovery 刷错会失去进入恢复模式的能力，救砖只能靠短接 R37 强刷。
+脚本已强制备份到 `/data/bak_recovery.img` 并回传到电脑 `backup/`。
 
 ## 关于 APK 版
 
